@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Text;
 using MySql.Data.MySqlClient;
 
 namespace BubbyPlanetShowroom
@@ -106,6 +108,81 @@ namespace BubbyPlanetShowroom
             return rank >= fromRank && rank <= toRank;
         }
 
+        public readonly struct HeldCoupon
+        {
+            public string Phone { get; init; }
+            public string Code { get; init; }
+            public string CustomerName { get; init; }
+        }
+
+        /// <summary>
+        /// A mobile can hold one coupon. Returns the numbers in this range that already have one.
+        /// </summary>
+        public static List<HeldCoupon> CustomersAlreadyHoldingACoupon(
+            IEnumerable<string> phones,
+            IReadOnlyDictionary<string, string> couponByPhone,
+            IReadOnlyDictionary<string, string>? nameByPhone = null)
+        {
+            var taken = new List<HeldCoupon>();
+            var seen = new HashSet<string>();
+            foreach (string raw in phones)
+            {
+                string phone = NormalizePhone(raw);
+                if (phone.Length != 10 || !seen.Add(phone))
+                    continue;
+                if (!couponByPhone.TryGetValue(phone, out string? code) || string.IsNullOrWhiteSpace(code))
+                    continue;
+
+                string name = "";
+                if (nameByPhone != null && nameByPhone.TryGetValue(phone, out string? foundName))
+                    name = foundName ?? "";
+                taken.Add(new HeldCoupon
+                {
+                    Phone = phone,
+                    Code = CouponCalculations.NormalizeCode(code),
+                    CustomerName = name.Trim()
+                });
+            }
+
+            return taken;
+        }
+
+        public static string BlockedBecauseAlreadyAssigned(IReadOnlyList<HeldCoupon> taken)
+        {
+            var text = new StringBuilder();
+            text.Append("One customer can have only one coupon. Nothing was assigned.");
+            text.AppendLine();
+            text.Append(taken.Count).Append(taken.Count == 1 ? " already has a coupon:" : " already have a coupon:");
+            int shown = taken.Count < 8 ? taken.Count : 8;
+            for (int i = 0; i < shown; i++)
+            {
+                HeldCoupon item = taken[i];
+                text.AppendLine();
+                if (item.CustomerName.Length > 0)
+                    text.Append(item.CustomerName).Append("  ");
+                text.Append(item.Phone).Append("  ").Append(item.Code);
+            }
+
+            if (taken.Count > shown)
+            {
+                text.AppendLine();
+                text.Append("and ").Append(taken.Count - shown).Append(" more.");
+            }
+
+            return text.ToString();
+        }
+
+        public static (bool found, int fromRank, int toRank) ClipRankRange(int fromRank, int toRank, int listSize)
+        {
+            int start = fromRank < 1 ? 1 : fromRank;
+            int end = toRank < 1 ? start : toRank;
+            if (listSize < 1 || start > end || start > listSize)
+                return (false, start, end);
+            if (end > listSize)
+                end = listSize;
+            return (true, start, end);
+        }
+
         public static (DateTime From, DateTime ToExclusive) ThisMonth(DateTime today)
         {
             DateTime from = new DateTime(today.Year, today.Month, 1);
@@ -119,7 +196,8 @@ namespace BubbyPlanetShowroom
             bool phoneIsAssigned,
             int usesPerPhone,
             int redeemedCount,
-            bool specialOnly = false)
+            bool specialOnly = false,
+            DateTime? validTo = null)
         {
             string normalizedCode = CouponCalculations.NormalizeCode(code);
             string normalizedPhone = NormalizePhone(phone);
@@ -129,20 +207,20 @@ namespace BubbyPlanetShowroom
                 {
                     Allowed = false,
                     Status = "Assign mobiles",
-                    Message = $"Coupon {normalizedCode} is for special customers. Assign their mobiles on Top Customers."
+                    Message = $"Coupon {normalizedCode} special customers ke liye hai. Unka mobile Top Customers me daalo."
                 };
             }
 
             if (normalizedPhone.Length != 10)
             {
                 string why = hasAssignments
-                    ? $"Coupon {normalizedCode} is only for assigned numbers."
-                    : $"Coupon {normalizedCode} needs the mobile so each number can be limited.";
+                    ? $"Coupon {normalizedCode} sirf assigned numbers par lagega."
+                    : $"Coupon {normalizedCode} ke liye mobile chahiye, taaki har number ki limit lage.";
                 return new CouponPhoneGateResult
                 {
                     Allowed = false,
                     Status = "Enter mobile",
-                    Message = "Enter the customer's 10-digit mobile. " + why
+                    Message = "Customer ka 10 digit mobile daalo. " + why
                 };
             }
 
@@ -152,7 +230,54 @@ namespace BubbyPlanetShowroom
                 {
                     Allowed = false,
                     Status = "Not for this number",
-                    Message = $"Coupon {normalizedCode} is not assigned to {normalizedPhone}."
+                    Message = $"Coupon {normalizedCode} is number {normalizedPhone} par assigned nahi hai."
+                };
+            }
+
+            int allowed = AllowedUses(usesPerPhone);
+            int used = Math.Max(0, redeemedCount);
+            if (used >= allowed)
+            {
+                string until = validTo.HasValue
+                    ? "\n" + validTo.Value.ToString("dd-MMM-yyyy") + " tak valid hai."
+                    : "";
+                return new CouponPhoneGateResult
+                {
+                    Allowed = false,
+                    Status = "Already used",
+                    Message = $"Yeh customer coupon {normalizedCode} ko {used} mein se {allowed} baar laga chuka hai. Dubara nahi lagega.{until}"
+                };
+            }
+
+            return new CouponPhoneGateResult { Allowed = true };
+        }
+
+        /// <summary>
+        /// Date window first, then the uses saved on the coupon. Two uses means the third apply is refused.
+        /// </summary>
+        public static CouponPhoneGateResult CheckDateAndUses(
+            string? code,
+            DateTime today,
+            DateTime validFrom,
+            DateTime validTo,
+            bool isActive,
+            int usesPerPhone,
+            int redeemedCount)
+        {
+            string normalized = CouponCalculations.NormalizeCode(code);
+            string status = CouponCalculations.StatusOn(today, validFrom, validTo, isActive);
+            if (status == "Valid" && !CouponCalculations.IsWithinValidity(today, validFrom, validTo))
+                status = CouponCalculations.CalendarDate(today) < CouponCalculations.CalendarDate(validFrom)
+                    ? "Upcoming"
+                    : "Expired";
+
+            if (status != "Valid")
+            {
+                return new CouponPhoneGateResult
+                {
+                    Allowed = false,
+                    Status = status,
+                    Message = CouponCalculations.WindowMessage(normalized, status, validFrom, validTo, today)
                 };
             }
 
@@ -164,11 +289,18 @@ namespace BubbyPlanetShowroom
                 {
                     Allowed = false,
                     Status = "Already used",
-                    Message = $"Mobile {normalizedPhone} has already used coupon {normalizedCode} {used} of {allowed} time(s)."
+                    Message = "Yeh customer coupon " + normalized + " ko " + used + " mein se " + allowed
+                        + " baar laga chuka hai. Dubara nahi lagega.\n"
+                        + validTo.ToString("dd-MMM-yyyy") + " tak valid hai."
                 };
             }
 
-            return new CouponPhoneGateResult { Allowed = true };
+            return new CouponPhoneGateResult
+            {
+                Allowed = true,
+                Status = "Valid",
+                Message = validTo.ToString("dd-MMM-yyyy") + " tak valid hai. " + used + " mein se " + allowed + " baar use hua."
+            };
         }
 
         public static CouponPhoneUse ReadUse(MySqlConnection conn, string code, string? phone)

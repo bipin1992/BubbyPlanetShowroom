@@ -1,5 +1,6 @@
 using System.Drawing.Printing;
 using System.Linq;
+using System.Windows.Forms;
 
 namespace BubbyPlanetShowroom
 {
@@ -10,9 +11,9 @@ namespace BubbyPlanetShowroom
         internal const string LabelPrinterName = "BubbyPlanet";
         internal const string ReceiptReturnPrinterName = "Receipt_BubbyPlanet";
 
-        // true  = receipt/return bill Microsoft Print to PDF me Save As dialog se dikhega
-        // false = shop thermal printer (Receipt_BubbyPlanet)
-        internal const bool PrintReceiptToMicrosoftPdf = false;
+        // Testing on  = bill opens on screen.
+        // Testing off = shop thermal printer (Receipt_BubbyPlanet).
+        internal static bool PrintReceiptToMicrosoftPdf = Testing.Enabled;
 
         private const string MicrosoftPdfPrinterName = "Microsoft Print to PDF";
 
@@ -27,6 +28,45 @@ namespace BubbyPlanetShowroom
                 ApplyPrinter(doc, MicrosoftPdfPrinterName);
             else
                 ApplyPrinter(doc, ReceiptReturnPrinterName);
+        }
+
+        internal static void PrintReceiptOrReturn(PrintDocument doc)
+        {
+            if (doc == null)
+                return;
+
+            ApplyReceiptReturnPrinter(doc);
+
+            if (!PrintReceiptToMicrosoftPdf)
+            {
+                doc.Print();
+                return;
+            }
+
+            using PrintPreviewDialog preview = new PrintPreviewDialog
+            {
+                Document = doc,
+                WindowState = FormWindowState.Maximized,
+                UseAntiAlias = true,
+                Text = "Bill"
+            };
+            HidePreviewPrintButton(preview);
+            preview.ShowDialog();
+        }
+
+        private static void HidePreviewPrintButton(PrintPreviewDialog preview)
+        {
+            foreach (Control control in preview.Controls)
+            {
+                if (control is not ToolStrip strip)
+                    continue;
+
+                foreach (ToolStripItem item in strip.Items)
+                {
+                    if (item.Name == "printToolStripButton")
+                        item.Visible = false;
+                }
+            }
         }
 
         private static void ApplyPrinter(PrintDocument doc, string configuredName)

@@ -40,10 +40,14 @@ namespace BubbyPlanetShowroom
         Label lblCouponStatus;
         TextBox txtCouponCode;
         TextBox txtCouponTitle;
+        TextBox txtCouponMessage;
         DateTimePicker dtValidFrom;
         DateTimePicker dtValidTo;
         NumericUpDown nudCouponMinAmount;
         NumericUpDown nudCouponDiscountAmount;
+        NumericUpDown nudCouponPercent;
+        RadioButton rdoCouponFixed;
+        RadioButton rdoCouponPercent;
         CheckBox chkCouponActive;
         RadioButton rdoCouponAll;
         RadioButton rdoCouponSpecial;
@@ -724,7 +728,7 @@ WHERE id=@id;", conn);
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42F));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 198F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 444F));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 24F));
 
@@ -734,7 +738,7 @@ WHERE id=@id;", conn);
                 TextAlign = ContentAlignment.MiddleLeft,
                 Font = new Font("Segoe UI", 10, FontStyle.Bold),
                 Padding = new Padding(12, 0, 0, 0),
-                Text = "Coupons — choose All customers or Special customers before you save"
+                Text = "Coupons — fixed discount with a minimum purchase, or percent off with no minimum"
             };
 
             Panel topBar = new Panel { Dock = DockStyle.Fill, Padding = new Padding(12, 6, 12, 6) };
@@ -757,7 +761,7 @@ WHERE id=@id;", conn);
                 Padding = new Padding(12, 8, 12, 8),
                 BackColor = Color.White,
                 ColumnCount = 4,
-                RowCount = 5
+                RowCount = 8
             };
             form.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110F));
             form.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
@@ -768,9 +772,21 @@ WHERE id=@id;", conn);
             form.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
             form.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
             form.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
+            form.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
+            form.RowStyles.Add(new RowStyle(SizeType.Absolute, 168F));
+            form.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
 
             txtCouponCode = new TextBox { Dock = DockStyle.Fill, PlaceholderText = "e.g. BUBBY10" };
             txtCouponTitle = new TextBox { Dock = DockStyle.Fill, PlaceholderText = "e.g. Instagram 10% festive offer" };
+            txtCouponMessage = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Multiline = true,
+                AcceptsReturn = true,
+                ScrollBars = ScrollBars.Vertical,
+                MaxLength = 1000,
+                PlaceholderText = "This message is sent to every mobile assigned to this coupon"
+            };
             dtValidFrom = new DateTimePicker
             {
                 Dock = DockStyle.Fill,
@@ -805,6 +821,38 @@ WHERE id=@id;", conn);
                 ThousandsSeparator = true,
                 Value = 0
             };
+            nudCouponPercent = new NumericUpDown
+            {
+                Dock = DockStyle.Fill,
+                Minimum = 0,
+                Maximum = 100,
+                DecimalPlaces = 2,
+                Increment = 1,
+                Value = 0
+            };
+            rdoCouponFixed = new RadioButton
+            {
+                Text = "Fixed discount, minimum purchase",
+                Checked = true,
+                AutoSize = true,
+                Margin = new Padding(0, 6, 18, 0)
+            };
+            rdoCouponPercent = new RadioButton
+            {
+                Text = "Percent off, no minimum",
+                AutoSize = true,
+                Margin = new Padding(0, 6, 0, 0)
+            };
+            rdoCouponFixed.CheckedChanged += (_, _) => ApplyCouponKind();
+            var kind = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0)
+            };
+            kind.Controls.Add(rdoCouponFixed);
+            kind.Controls.Add(rdoCouponPercent);
             dtValidFrom.ValueChanged += (_, _) =>
             {
                 if (dtValidTo.Value.Date < dtValidFrom.Value.Date)
@@ -854,17 +902,26 @@ WHERE id=@id;", conn);
             form.Controls.Add(dtValidFrom, 1, 2);
             form.Controls.Add(new Label { Text = "Valid To", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 2, 2);
             form.Controls.Add(dtValidTo, 3, 2);
-            form.Controls.Add(new Label { Text = "Min Amount", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 3);
-            form.Controls.Add(nudCouponMinAmount, 1, 3);
-            form.Controls.Add(new Label { Text = "Discount ₹", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 2, 3);
-            form.Controls.Add(nudCouponDiscountAmount, 3, 3);
-            form.Controls.Add(new Label { Text = "Uses / phone", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 4);
-            form.Controls.Add(nudCouponUsesPerPhone, 1, 4);
-            form.Controls.Add(chkCouponActive, 2, 4);
+            form.Controls.Add(new Label { Text = "Kind", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 3);
+            form.Controls.Add(kind, 1, 3);
+            form.SetColumnSpan(kind, 3);
+            form.Controls.Add(new Label { Text = "Min Amount", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 4);
+            form.Controls.Add(nudCouponMinAmount, 1, 4);
+            form.Controls.Add(new Label { Text = "Discount ₹", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 2, 4);
+            form.Controls.Add(nudCouponDiscountAmount, 3, 4);
+            form.Controls.Add(new Label { Text = "Discount %", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 5);
+            form.Controls.Add(nudCouponPercent, 1, 5);
+            form.Controls.Add(new Label { Text = "Uses / phone", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 2, 5);
+            form.Controls.Add(nudCouponUsesPerPhone, 3, 5);
+            form.Controls.Add(new Label { Text = "Message", TextAlign = ContentAlignment.TopLeft, Dock = DockStyle.Fill, Padding = new Padding(0, 8, 0, 0) }, 0, 6);
+            form.Controls.Add(txtCouponMessage, 1, 6);
+            form.SetColumnSpan(txtCouponMessage, 3);
+            form.Controls.Add(chkCouponActive, 1, 7);
             Button btnSaveInline = new Button { Text = "Save Coupon", Dock = DockStyle.Fill };
             btnSaveInline.Click += (_, _) => UpsertCoupon();
-            form.Controls.Add(btnSaveInline, 3, 4);
+            form.Controls.Add(btnSaveInline, 3, 7);
             ApplyCouponAudience();
+            ApplyCouponKind();
 
             dgvCoupons = new DataGridView
             {
@@ -891,7 +948,8 @@ WHERE id=@id;", conn);
             dgvCoupons.ColumnHeadersDefaultCellStyle.Font = new Font("Segoe UI", 9, FontStyle.Bold);
             dgvCoupons.Columns.Add(new DataGridViewTextBoxColumn { Name = "id", DataPropertyName = "id", HeaderText = "ID", FillWeight = 8 });
             dgvCoupons.Columns.Add(new DataGridViewTextBoxColumn { Name = "coupon_code", DataPropertyName = "coupon_code", HeaderText = "Code", FillWeight = 16 });
-            dgvCoupons.Columns.Add(new DataGridViewTextBoxColumn { Name = "title", DataPropertyName = "title", HeaderText = "Title", FillWeight = 20 });
+            dgvCoupons.Columns.Add(new DataGridViewTextBoxColumn { Name = "title", DataPropertyName = "title", HeaderText = "Title", FillWeight = 16 });
+            dgvCoupons.Columns.Add(new DataGridViewTextBoxColumn { Name = "offer_message", DataPropertyName = "offer_message", HeaderText = "Message", FillWeight = 22 });
             dgvCoupons.Columns.Add(new DataGridViewTextBoxColumn { Name = "audience", DataPropertyName = "audience", HeaderText = "For", FillWeight = 16 });
             dgvCoupons.Columns.Add(new DataGridViewTextBoxColumn
             {
@@ -908,6 +966,21 @@ WHERE id=@id;", conn);
                 HeaderText = "Discount ₹",
                 FillWeight = 12,
                 DefaultCellStyle = new DataGridViewCellStyle { Format = "0.00" }
+            });
+            dgvCoupons.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "discount_type",
+                DataPropertyName = "kind",
+                HeaderText = "Kind",
+                FillWeight = 14
+            });
+            dgvCoupons.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "discount_percent",
+                DataPropertyName = "discount_percent",
+                HeaderText = "Discount %",
+                FillWeight = 12,
+                DefaultCellStyle = new DataGridViewCellStyle { Format = "0.##" }
             });
             dgvCoupons.Columns.Add(new DataGridViewTextBoxColumn
             {
@@ -965,7 +1038,7 @@ WHERE id=@id;", conn);
                 DB.EnsureCouponSchema(conn);
 
                 using var da = new MySqlDataAdapter(
-                    @"SELECT id, coupon_code, title, min_purchase_amount, discount_amount, uses_per_phone, valid_from, valid_to, is_active, for_special,
+                    @"SELECT id, coupon_code, title, offer_message, min_purchase_amount, discount_amount, discount_type, discount_percent, uses_per_phone, valid_from, valid_to, is_active, for_special,
 (SELECT COUNT(*) FROM inv_coupon_phones p WHERE p.coupon_id = inv_coupons.id) AS assigned_phones
 FROM inv_coupons
 ORDER BY is_active DESC, valid_to DESC, coupon_code",
@@ -979,6 +1052,8 @@ ORDER BY is_active DESC, valid_to DESC, coupon_code",
                     couponsTable.Columns.Add("active_text", typeof(string));
                 if (!couponsTable.Columns.Contains("audience"))
                     couponsTable.Columns.Add("audience", typeof(string));
+                if (!couponsTable.Columns.Contains("kind"))
+                    couponsTable.Columns.Add("kind", typeof(string));
 
                 DateTime today = DateTime.Today;
                 foreach (DataRow row in couponsTable.Rows)
@@ -991,6 +1066,8 @@ ORDER BY is_active DESC, valid_to DESC, coupon_code",
                     int assigned = Convert.ToInt32(row["assigned_phones"]);
                     bool special = CouponCalculations.ToBool(row["for_special"]) || assigned > 0;
                     row["audience"] = special ? "Special" : "All customers";
+                    bool percent = string.Equals(row["discount_type"]?.ToString(), "percent", StringComparison.OrdinalIgnoreCase);
+                    row["kind"] = percent ? "Percent" : "Fixed";
                 }
 
                 dgvCoupons.DataSource = null;
@@ -1011,14 +1088,18 @@ ORDER BY is_active DESC, valid_to DESC, coupon_code",
             editingCouponId = 0;
             txtCouponCode.Text = "";
             txtCouponTitle.Text = "";
+            txtCouponMessage.Text = "";
             dtValidFrom.Value = DateTime.Today;
             dtValidTo.Value = DateTime.Today;
             nudCouponMinAmount.Value = 0;
             nudCouponDiscountAmount.Value = 0;
+            nudCouponPercent.Value = 0;
             nudCouponUsesPerPhone.Value = 1;
             chkCouponActive.Checked = true;
             rdoCouponAll.Checked = true;
+            rdoCouponFixed.Checked = true;
             ApplyCouponAudience();
+            ApplyCouponKind();
             btnCouponSave.Text = "Add Coupon";
             lblCouponStatus.Text = couponsTable == null
                 ? "New coupon."
@@ -1037,10 +1118,27 @@ ORDER BY is_active DESC, valid_to DESC, coupon_code",
             editingCouponId = id;
             txtCouponCode.Text = dgvCoupons.CurrentRow.Cells["coupon_code"]?.Value?.ToString() ?? "";
             txtCouponTitle.Text = dgvCoupons.CurrentRow.Cells["title"]?.Value?.ToString() ?? "";
+            txtCouponMessage.Text = dgvCoupons.CurrentRow.Cells["offer_message"]?.Value?.ToString() ?? "";
             decimal minAmount = CouponCalculations.ToAmount(dgvCoupons.CurrentRow.Cells["min_purchase_amount"]?.Value);
-            nudCouponMinAmount.Value = Math.Min(nudCouponMinAmount.Maximum, Math.Max(nudCouponMinAmount.Minimum, minAmount));
             decimal discountAmount = CouponCalculations.ToAmount(dgvCoupons.CurrentRow.Cells["discount_amount"]?.Value);
-            nudCouponDiscountAmount.Value = Math.Min(nudCouponDiscountAmount.Maximum, Math.Max(nudCouponDiscountAmount.Minimum, discountAmount));
+            decimal discountPercent = CouponCalculations.ToAmount(dgvCoupons.CurrentRow.Cells["discount_percent"]?.Value);
+            string kind = dgvCoupons.CurrentRow.Cells["discount_type"]?.Value?.ToString() ?? "";
+            bool percent = string.Equals(kind, "Percent", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(kind, "percent", StringComparison.OrdinalIgnoreCase);
+            if (percent)
+                rdoCouponPercent.Checked = true;
+            else
+                rdoCouponFixed.Checked = true;
+            ApplyCouponKind();
+            if (percent)
+            {
+                nudCouponPercent.Value = Math.Min(nudCouponPercent.Maximum, Math.Max(nudCouponPercent.Minimum, discountPercent));
+            }
+            else
+            {
+                nudCouponMinAmount.Value = Math.Min(nudCouponMinAmount.Maximum, Math.Max(nudCouponMinAmount.Minimum, minAmount));
+                nudCouponDiscountAmount.Value = Math.Min(nudCouponDiscountAmount.Maximum, Math.Max(nudCouponDiscountAmount.Minimum, discountAmount));
+            }
             int usesPerPhone = (int)CouponCalculations.ToAmount(dgvCoupons.CurrentRow.Cells["uses_per_phone"]?.Value);
             if (usesPerPhone < 1)
                 usesPerPhone = 1;
@@ -1077,14 +1175,34 @@ ORDER BY is_active DESC, valid_to DESC, coupon_code",
             nudCouponUsesPerPhone.Enabled = true;
         }
 
+        private void ApplyCouponKind()
+        {
+            bool percent = rdoCouponPercent.Checked;
+            nudCouponMinAmount.Enabled = !percent;
+            nudCouponDiscountAmount.Enabled = !percent;
+            nudCouponPercent.Enabled = percent;
+            if (percent)
+            {
+                nudCouponMinAmount.Value = 0;
+                nudCouponDiscountAmount.Value = 0;
+            }
+            else
+            {
+                nudCouponPercent.Value = 0;
+            }
+        }
+
         private void UpsertCoupon()
         {
             string code = CouponCalculations.NormalizeCode(txtCouponCode.Text);
             string title = (txtCouponTitle.Text ?? "").Trim();
+            string offerMessage = (txtCouponMessage.Text ?? "").Trim();
             DateTime validFrom = dtValidFrom.Value.Date;
             DateTime validTo = dtValidTo.Value.Date;
-            decimal minAmount = nudCouponMinAmount.Value;
-            decimal discountAmount = nudCouponDiscountAmount.Value;
+            bool percentOffer = rdoCouponPercent.Checked;
+            decimal minAmount = percentOffer ? 0m : nudCouponMinAmount.Value;
+            decimal discountAmount = percentOffer ? 0m : nudCouponDiscountAmount.Value;
+            decimal discountPercent = percentOffer ? nudCouponPercent.Value : 0m;
             bool special = rdoCouponSpecial.Checked;
             int usesPerPhone = (int)nudCouponUsesPerPhone.Value;
             int isActive = chkCouponActive.Checked ? 1 : 0;
@@ -1110,6 +1228,32 @@ ORDER BY is_active DESC, valid_to DESC, coupon_code",
                 return;
             }
 
+            if (percentOffer)
+            {
+                if (discountPercent <= 0m)
+                {
+                    MessageBox.Show("Enter the percent off, for example 20. This coupon has no minimum purchase.");
+                    nudCouponPercent.Focus();
+                    return;
+                }
+            }
+            else
+            {
+                if (minAmount <= 0m)
+                {
+                    MessageBox.Show("Fixed discount needs a minimum purchase, for example 1000.");
+                    nudCouponMinAmount.Focus();
+                    return;
+                }
+
+                if (discountAmount <= 0m)
+                {
+                    MessageBox.Show("Enter the fixed discount, for example 100.");
+                    nudCouponDiscountAmount.Focus();
+                    return;
+                }
+            }
+
             try
             {
                 using var conn = DB.GetConnection();
@@ -1119,14 +1263,17 @@ ORDER BY is_active DESC, valid_to DESC, coupon_code",
                 if (editingCouponId <= 0)
                 {
                     using var cmd = new MySqlCommand(@"
-INSERT INTO inv_coupons (coupon_code, title, valid_from, valid_to, min_purchase_amount, discount_amount, uses_per_phone, is_active, for_special)
-VALUES (@code, @title, @validFrom, @validTo, @minAmount, @discountAmount, @uses, @active, @special);", conn);
+INSERT INTO inv_coupons (coupon_code, title, offer_message, valid_from, valid_to, min_purchase_amount, discount_amount, discount_type, discount_percent, uses_per_phone, is_active, for_special)
+VALUES (@code, @title, @message, @validFrom, @validTo, @minAmount, @discountAmount, @discountType, @discountPercent, @uses, @active, @special);", conn);
                     cmd.Parameters.AddWithValue("@code", code);
                     cmd.Parameters.AddWithValue("@title", title);
+                    cmd.Parameters.AddWithValue("@message", offerMessage);
                     cmd.Parameters.Add("@validFrom", MySqlDbType.Date).Value = validFrom.Date;
                     cmd.Parameters.Add("@validTo", MySqlDbType.Date).Value = validTo.Date;
                     cmd.Parameters.AddWithValue("@minAmount", minAmount);
                     cmd.Parameters.AddWithValue("@discountAmount", discountAmount);
+                    cmd.Parameters.AddWithValue("@discountType", percentOffer ? "percent" : "fixed");
+                    cmd.Parameters.AddWithValue("@discountPercent", discountPercent);
                     cmd.Parameters.AddWithValue("@uses", usesPerPhone);
                     cmd.Parameters.AddWithValue("@active", isActive);
                     cmd.Parameters.AddWithValue("@special", special ? 1 : 0);
@@ -1138,10 +1285,13 @@ VALUES (@code, @title, @validFrom, @validTo, @minAmount, @discountAmount, @uses,
 UPDATE inv_coupons SET
     coupon_code=@code,
     title=@title,
+    offer_message=@message,
     valid_from=@validFrom,
     valid_to=@validTo,
     min_purchase_amount=@minAmount,
     discount_amount=@discountAmount,
+    discount_type=@discountType,
+    discount_percent=@discountPercent,
     uses_per_phone=@uses,
     is_active=@active,
     for_special=@special
@@ -1149,10 +1299,13 @@ WHERE id=@id;", conn);
                     cmd.Parameters.AddWithValue("@id", editingCouponId);
                     cmd.Parameters.AddWithValue("@code", code);
                     cmd.Parameters.AddWithValue("@title", title);
+                    cmd.Parameters.AddWithValue("@message", offerMessage);
                     cmd.Parameters.Add("@validFrom", MySqlDbType.Date).Value = validFrom.Date;
                     cmd.Parameters.Add("@validTo", MySqlDbType.Date).Value = validTo.Date;
                     cmd.Parameters.AddWithValue("@minAmount", minAmount);
                     cmd.Parameters.AddWithValue("@discountAmount", discountAmount);
+                    cmd.Parameters.AddWithValue("@discountType", percentOffer ? "percent" : "fixed");
+                    cmd.Parameters.AddWithValue("@discountPercent", discountPercent);
                     cmd.Parameters.AddWithValue("@uses", usesPerPhone);
                     cmd.Parameters.AddWithValue("@active", isActive);
                     cmd.Parameters.AddWithValue("@special", special ? 1 : 0);

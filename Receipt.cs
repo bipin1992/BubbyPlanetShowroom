@@ -108,10 +108,15 @@ namespace BubbyPlanetShowroom
         private string lastRewardCheckMobile = "";
         private decimal lastRewardCheckGrandTotal = -1;
         private int? qtyBeforeEdit;
+        private decimal? discountBeforeEdit;
 
         private decimal itemsGrandTotal = 0;
         private decimal appliedCouponDiscount = 0;
         private string appliedCouponCode = "";
+        private bool specialPercentActive;
+        private decimal specialCouponPercent;
+        private bool couponApplyBusy;
+        private bool couponNoticeOpen;
 
         private bool isLoadingHoldBill = false;
         private bool pendingResumeChecked = false;
@@ -195,13 +200,34 @@ namespace BubbyPlanetShowroom
             decimal rewardDiscount)
         {
             autoDiscount = ClampDiscount(autoDiscount);
-            manualDiscount = Math.Max(0, manualDiscount);
-            rewardDiscount = Math.Max(0, rewardDiscount);
+            manualDiscount = ClampDiscount(manualDiscount);
+            rewardDiscount = ClampDiscount(rewardDiscount);
 
             row.Cells["Auto_Discount"].Value = autoDiscount;
             row.Cells["Manual_Discount"].Value = manualDiscount;
             row.Cells["Reward_Discount"].Value = rewardDiscount;
             row.Cells[1].Value = ClampDiscount(autoDiscount + manualDiscount + rewardDiscount);
+        }
+
+        private decimal RowRewardPercent(DataGridViewRow row)
+        {
+            if (IsManualDiscountRow(row))
+                return 0m;
+            if (rewardApplied)
+                return rewardDiscountPercent;
+            return GetCellDecimal(row, "Reward_Discount");
+        }
+
+        /// <summary>
+        /// A typed sale discount stays at that percent. Reward and coupon do not move it.
+        /// </summary>
+        private void KeepSaleDiscountFixed(DataGridViewRow row)
+        {
+            decimal manual = ClampDiscount(GetCellDecimal(row, "Manual_Discount"));
+            row.Cells["Auto_Discount"].Value = 0m;
+            row.Cells["Manual_Discount"].Value = manual;
+            row.Cells["Reward_Discount"].Value = 0m;
+            row.Cells[1].Value = manual;
         }
 
         private bool IsManualDiscountRow(DataGridViewRow row)
@@ -210,11 +236,8 @@ namespace BubbyPlanetShowroom
             bool flagged = manualVal is bool b
                 ? b
                 : manualVal?.ToString() == "1";
-            if (!flagged)
-                return false;
-
-            // Typing 0, or just leaving the cell, is not a sale lock.
-            return GetCellDecimal(row, "Manual_Discount") > 0;
+            // Zero is still a manual overwrite. Mall must not come back on that item.
+            return flagged;
         }
 
         private void LstHoldBills_DoubleClick(object sender, EventArgs e)
@@ -393,7 +416,7 @@ namespace BubbyPlanetShowroom
             EnsureAppliedRewardStillEligible();
             if (rewardApplied)
             {
-                if (!HasRewardApplicableRows())
+                if (!HasNormalRewardItem())
                     RemoveRewardDiscount();
                 else
                     ApplyRewardDiscount();
@@ -614,10 +637,7 @@ namespace BubbyPlanetShowroom
             dgvRight.Columns["Reward_Discount"].Visible = false;
 
             dgvRight.Columns.Add("Coupon_Off", "Coupon");
-            dgvRight.Columns["Coupon_Off"].ReadOnly = true;
-            dgvRight.Columns["Coupon_Off"].FillWeight = 8;
-            dgvRight.Columns["Coupon_Off"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
-            dgvRight.Columns["Coupon_Off"].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleRight;
+            dgvRight.Columns["Coupon_Off"].Visible = false;
 
             btnReset = new Button();
             btnReset.Text = "Reset Bill";
@@ -736,10 +756,22 @@ namespace BubbyPlanetShowroom
             txtCouponCode = new TextBox();
             txtCouponCode.Dock = DockStyle.Fill;
             txtCouponCode.Font = new Font("Segoe UI", 11);
-            txtCouponCode.CharacterCasing = CharacterCasing.Upper;
             txtCouponCode.PlaceholderText = "Code";
             txtCouponCode.Margin = new Padding(0, 0, 8, 0);
-            txtCouponCode.Leave += (_, _) => RefreshCouponHint();
+            txtCouponCode.Leave += (_, _) =>
+            {
+                if (couponNoticeOpen)
+                    return;
+                couponNoticeOpen = true;
+                try
+                {
+                    ValidateEnteredCoupon(showMessage: true);
+                }
+                finally
+                {
+                    couponNoticeOpen = false;
+                }
+            };
             txtCouponCode.KeyDown += TxtCouponCode_KeyDown;
 
             couponPanel.Controls.Add(lblCoupon, 0, 0);
@@ -1072,6 +1104,7 @@ namespace BubbyPlanetShowroom
             rightPanel.Controls.Add(lstHoldBills);
 
             dgvRight.CellBeginEdit += DgvRight_CellBeginEdit;
+            dgvRight.CellParsing += DgvRight_CellParsing;
             dgvRight.CellEndEdit += DgvRight_CellEndEdit;
             dgvRight.UserDeletedRow += (_, _) => MaybeCheckRewardDiscount();
             dgvRight.CellFormatting += DgvRight_LastScanCellFormatting;
@@ -1291,9 +1324,7 @@ namespace BubbyPlanetShowroom
                 decimal discount;
                 if (IsManualDiscountRow(row))
                 {
-                    discount = ClampDiscount(
-                        GetCellDecimal(row, "Manual_Discount") +
-                        rewardDiscount);
+                    discount = ClampDiscount(GetCellDecimal(row, "Manual_Discount"));
                 }
                 else
                 {
@@ -1365,8 +1396,9 @@ namespace BubbyPlanetShowroom
             if (isLoadingHoldBill || !rewardApplied)
                 return;
 
-            // Qty 0 removes the line — if only manual (or empty) left, reward has nowhere to apply.
-            if (!HasRewardApplicableRows())
+            // Qty 0 removes the line. Sale-only bills do not use the reward,
+            // so it stays available for a later bill.
+            if (!HasNormalRewardItem())
             {
                 RemoveRewardDiscount();
                 return;
@@ -1501,9 +1533,22 @@ namespace BubbyPlanetShowroom
                 if (row.IsNewRow)
                     continue;
 
+                if (SpecialPercentOwnsLines())
+                {
+                    if (IsManualDiscountRow(row))
+                    {
+                        KeepSaleDiscountFixed(row);
+                        continue;
+                    }
+
+                    row.Cells["Reward_Discount"].Value = 0m;
+                    row.Cells[1].Value = specialCouponPercent;
+                    continue;
+                }
+
                 if (IsManualDiscountRow(row))
                 {
-                    SetDiscountBreakdown(row, 0, GetCellDecimal(row, "Manual_Discount"), 0);
+                    KeepSaleDiscountFixed(row);
                     continue;
                 }
 
@@ -1565,6 +1610,19 @@ namespace BubbyPlanetShowroom
                 return;
             }
 
+            if (!HasNormalRewardItem())
+            {
+                MessageBox.Show(
+                    "Is bill par sirf sale item hai.\nReward sale item par nahi lagta, isliye yeh reward agle bill ke liye bacha rahega.",
+                    "Reward Program",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                rewardApplied = false;
+                rewardDiscountPercent = 0;
+                currentMembership = "";
+                return;
+            }
+
             rewardApplied = true;
             rewardDiscountPercent = rewardDiscount;
             lastRewardMobile = txtMobile.Text.Trim();
@@ -1585,6 +1643,18 @@ namespace BubbyPlanetShowroom
             return false;
         }
 
+        private bool HasNormalRewardItem()
+        {
+            foreach (DataGridViewRow row in dgvRight.Rows)
+            {
+                if (row.IsNewRow || row.Cells[0].Value == null)
+                    continue;
+                if (!IsManualDiscountRow(row))
+                    return true;
+            }
+            return false;
+        }
+
         private void ApplyRewardDiscount()
         {
             foreach (DataGridViewRow row in dgvRight.Rows)
@@ -1592,14 +1662,23 @@ namespace BubbyPlanetShowroom
                 if (row.IsNewRow)
                     continue;
 
-                // A typed percent replaces auto on that line. Reward still adds, same as other items.
+                if (SpecialPercentOwnsLines())
+                {
+                    if (IsManualDiscountRow(row))
+                    {
+                        KeepSaleDiscountFixed(row);
+                        continue;
+                    }
+
+                    row.Cells["Reward_Discount"].Value = rewardDiscountPercent;
+                    row.Cells["Manual_Discount"].Value = 0m;
+                    row.Cells[1].Value = CouponShownPercent();
+                    continue;
+                }
+
                 if (IsManualDiscountRow(row))
                 {
-                    SetDiscountBreakdown(
-                        row,
-                        0,
-                        GetCellDecimal(row, "Manual_Discount"),
-                        rewardDiscountPercent);
+                    KeepSaleDiscountFixed(row);
                     continue;
                 }
 
@@ -1888,13 +1967,16 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                 decimal defaultDiscount = GetAutoDiscountPercent(conn, itemcode ?? "", currentCustomerIsStaff);
                 decimal currentRewardDiscount = rewardApplied ? rewardDiscountPercent : 0;
                 decimal effectiveDiscount = ClampDiscount(defaultDiscount + currentRewardDiscount);
+                decimal shownDiscount = SpecialPercentOwnsLines()
+                    ? CouponShownPercent()
+                    : effectiveDiscount;
                 //DebugDiscountDecision(itemcode ?? "", mainCategory ?? "", stockAddedOn, defaultDiscount);
                 int qty = 1;
 
                 CalculateLineAmounts(
                     finalPrice,
                     gstPercent,
-                    effectiveDiscount,
+                    shownDiscount,
                     qty,
                     out decimal subtotal,
                     out decimal gstAmount,
@@ -1969,7 +2051,7 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                     decimal currentDiscount = GetCellDecimal(existingRow, 1);
                     decimal autoDiscount = defaultDiscount;
                     decimal manualDiscount = GetCellDecimal(existingRow, "Manual_Discount");
-                    decimal rowRewardDiscount = rewardApplied ? rewardDiscountPercent : 0;
+                    decimal rowRewardDiscount = rewardApplied ? rewardDiscountPercent : 0m;
 
                     if (!isManual)
                     {
@@ -1981,8 +2063,15 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                         if (manualDiscount <= 0)
                             manualDiscount = currentDiscount;
 
-                        discount = ClampDiscount(manualDiscount + rowRewardDiscount);
-                        SetDiscountBreakdown(existingRow, 0, manualDiscount, rowRewardDiscount);
+                        existingRow.Cells["Manual_Discount"].Value = ClampDiscount(manualDiscount);
+                        KeepSaleDiscountFixed(existingRow);
+                        discount = GetCellDecimal(existingRow, 1);
+                    }
+
+                    if (SpecialPercentOwnsLines() && !isManual)
+                    {
+                        discount = CouponShownPercent();
+                        existingRow.Cells[1].Value = discount;
                     }
 
                     CalculateLineAmounts(
@@ -2011,7 +2100,7 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                     CalculateLineAmounts(
                         finalPrice,
                         gstPercent,
-                        effectiveDiscount,
+                        shownDiscount,
                         qty,
                         out subtotal,
                         out gstAmount,
@@ -2021,7 +2110,7 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
 
                     dgvRight.Rows.Add(
                         name,               // 0 Item
-                        effectiveDiscount, // 1 Discount %
+                        shownDiscount, // 1 Discount %
                         size,               // 2 Size
                         finalPrice,         // 3 Price
                         qty,                // 4 Qty
@@ -2159,6 +2248,14 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
 
         private void RecalculateTotals()
         {
+            SumItemTotalsFromGrid();
+            EnsureAppliedRewardStillEligible();
+            if (!couponApplyBusy)
+                ApplyValidatedCouponToTotals(showMessage: false);
+        }
+
+        private void SumItemTotalsFromGrid()
+        {
             grandTotal = 0;
             totaltaxableamount = 0;
             totalgst = 0;
@@ -2199,9 +2296,6 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             totaltaxableamount = Round2(totaltaxableamount);
             totalgst = Round2(totalgst);
             itemsGrandTotal = Round2(grandTotal);
-
-            EnsureAppliedRewardStillEligible();
-            ApplyValidatedCouponToTotals(showMessage: false);
         }
 
 
@@ -2253,6 +2347,27 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
 
             bool hasDraft = draftScans.Count > 0;
             draftPanel.Visible = hasDraft;
+            UpdateActionButtonsState();
+        }
+
+        private bool DraftBlocksBill(bool showMessage)
+        {
+            if (draftScans.Count == 0)
+                return false;
+
+            if (showMessage)
+            {
+                string reason = draftScans[0].Reason ?? "";
+                string countText = draftScans.Count == 1
+                    ? "1 item is still in Draft (Not Added Items)."
+                    : draftScans.Count + " items are still in Draft (Not Added Items).";
+                MessageBox.Show(
+                    "Bill cannot continue. " + countText +
+                    (reason.Length == 0 ? "" : "\n" + reason) +
+                    "\nRetry that item or clear the draft first.");
+            }
+
+            return true;
         }
 
         private void RetrySelectedDraft()
@@ -2394,11 +2509,10 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                     bool isManual = IsManualDiscountRow(row);
 
                     decimal autoDiscount = GetAutoDiscountPercent(conn, itemCode, currentCustomerIsStaff);
-                    decimal manualDiscount = isManual ? GetCellDecimal(row, "Manual_Discount") : 0;
                     decimal rowRewardDiscount = rewardApplied ? rewardDiscountPercent : GetCellDecimal(row, "Reward_Discount");
 
                     if (isManual)
-                        SetDiscountBreakdown(row, 0, manualDiscount, rowRewardDiscount);
+                        KeepSaleDiscountFixed(row);
                     else
                         SetDiscountBreakdown(row, autoDiscount, 0, rowRewardDiscount);
                 }
@@ -2513,10 +2627,11 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                 return;
 
             bool hasItem = HasAtLeastOneItem();
+            bool canPrint = hasItem && draftScans.Count == 0;
             if (btnPrint != null)
             {
-                btnPrint.Enabled = hasItem;
-                btnPrint.BackColor = hasItem ? PrintEnabledColor : DisabledButtonColor;
+                btnPrint.Enabled = canPrint;
+                btnPrint.BackColor = canPrint ? PrintEnabledColor : DisabledButtonColor;
             }
             if (btnReset != null)
             {
@@ -2541,9 +2656,10 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             int itemCount = GetPrintableItemCount();
             // Base includes header/footer + return policy block.
             // Keep some extra room for customer details + discount breakdown per item.
-            int baseHeight = 610 + ReceiptCalculations.InstagramFooterHeight;
-            int perItemHeight = ReceiptCalculations.ShouldPrintSaleCoupon(appliedCouponCode) ? 110 : 95;
-            int extraCouponLines = ReceiptCalculations.ShouldPrintSaleCoupon(appliedCouponCode) ? 50 : 0;
+            int baseHeight = 650 + ReceiptCalculations.InstagramFooterHeight;
+            int summaryLines = ReceiptCalculations.SaleBillLines(ReadSaleCuts()).Length;
+            int perItemHeight = summaryLines > 3 ? 120 : 100;
+            int extraCouponLines = summaryLines * 16;
             int dynamicHeight = baseHeight + extraCouponLines + (itemCount * perItemHeight);
 
             PaperSize customSize = new PaperSize("Custom", 300, dynamicHeight);
@@ -2674,6 +2790,48 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                     g.DrawString($"Discount : {discountPercentVal:0.##}% (-{discountAmountInclTax:0.00})",normalFont,Brushes.Black,4,y);
                     y += 13;
 
+                    bool manualRow = IsManualDiscountRow(dgvRight.Rows[i]);
+                    bool percentCoupon = SpecialPercentOwnsLines();
+                    ReceiptCalculations.SplitLineCuts(
+                        priceVal,
+                        qtyVal,
+                        manualRow || percentCoupon ? 0m : GetCellDecimal(dgvRight.Rows[i], "Auto_Discount"),
+                        manualRow ? GetCellDecimal(dgvRight.Rows[i], "Manual_Discount") : 0m,
+                        manualRow ? 0m : RowRewardPercent(dgvRight.Rows[i]),
+                        percentCoupon && !manualRow ? specialCouponPercent : 0m,
+                        out _,
+                        out _,
+                        out decimal rowMall,
+                        out decimal rowManual,
+                        out decimal rowReward,
+                        out decimal rowCoupon);
+                    if (rowMall > 0m)
+                    {
+                        g.DrawString($"Mall discount: -{rowMall:0.00}", normalFont, Brushes.Black, 6, y);
+                        y += 13;
+                    }
+                    if (rowManual > 0m)
+                    {
+                        g.DrawString($"Manual discount: -{rowManual:0.00}", normalFont, Brushes.Black, 6, y);
+                        y += 13;
+                    }
+                    if (SpecialPercentOwnsLines() && rowCoupon > 0m)
+                    {
+                        g.DrawString(
+                            $"Coupon {appliedCouponCode} ({specialCouponPercent:0.##}%): -{rowCoupon:0.00}",
+                            boldFont,
+                            Brushes.Black,
+                            6,
+                            y);
+                        y += 13;
+                    }
+                    if (rowReward > 0m)
+                    {
+                        decimal rewardPercent = RowRewardPercent(dgvRight.Rows[i]);
+                        g.DrawString($"Reward ({rewardPercent:0.##}%): -{rowReward:0.00}", boldFont, Brushes.Black, 6, y);
+                        y += 13;
+                    }
+
                     g.DrawString($"Taxable: {subtotalVal:0.00}  GST: {gstVal:0.00}",normalFont,Brushes.Black,4,y);
                     y += 13;
 
@@ -2682,14 +2840,6 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
 
                     g.DrawString($"Net: {totalVal:0.00}",boldFont,Brushes.Black,6,y);
                     y += 15;
-
-                    if (dgvRight.Rows[i].Cells["Coupon_Off"] != null &&
-                        decimal.TryParse(dgvRight.Rows[i].Cells["Coupon_Off"].Value?.ToString(), out decimal couponOff) &&
-                        couponOff > 0m)
-                    {
-                        g.DrawString($"Coupon off: -{couponOff:0.00}", boldFont, Brushes.Black, 6, y);
-                        y += 13;
-                    }
 
                     g.DrawString("--------------------------------",normalFont,Brushes.Black,5,y);
                     y += 15;
@@ -2705,21 +2855,12 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             g.DrawString(new string('-', 48), normalFont, Brushes.Black, 5, y);
             y += 15;
 
-            g.DrawString("GRAND TOTAL: " + itemsGrandTotal.ToString("0.00"), totalFont, Brushes.Black, 5, y);
-            y += 22;
-
-            string[] couponLines = ReceiptCalculations.CouponBillLines(
-                appliedCouponCode,
-                appliedCouponDiscount,
-                grandTotal);
-            if (couponLines.Length > 0)
+            string[] saleLines = ReceiptCalculations.SaleBillLines(ReadSaleCuts());
+            for (int lineIndex = 0; lineIndex < saleLines.Length; lineIndex++)
             {
-                g.DrawString(couponLines[0], boldFont, Brushes.Black, 5, y);
-                y += 15;
-                g.DrawString(couponLines[1], boldFont, Brushes.Black, 5, y);
-                y += 18;
-                g.DrawString(couponLines[2], totalFont, Brushes.Black, 5, y);
-                y += 22;
+                bool payableLine = lineIndex == saleLines.Length - 1;
+                g.DrawString(saleLines[lineIndex], payableLine ? totalFont : boldFont, Brushes.Black, 5, y);
+                y += payableLine ? 22 : 15;
             }
 
             SumCouponAdjustedTotals(out decimal printTaxable, out decimal printGst, out _);
@@ -2776,19 +2917,19 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             y += 11;
             g.DrawString("12. Reward applies only with a 10-digit mobile.", policyFont, Brushes.Black, 5, y);
             y += 10;
-            g.DrawString("    The percent is purchases after the last reward", policyFont, Brushes.Black, 5, y);
+            g.DrawString("    It uses purchases after the last reward plus this bill.", policyFont, Brushes.Black, 5, y);
             y += 10;
-            g.DrawString("    plus this bill, added on every item.", policyFont, Brushes.Black, 5, y);
-            y += 10;
-            g.DrawString("    Manual sale items do not get reward.", policyFont, Brushes.Black, 5, y);
+            g.DrawString("    Reward is not applied on a sale item.", policyFont, Brushes.Black, 5, y);
             y += 11;
-            g.DrawString("13. The coupon amount splits equally on each item,", policyFont, Brushes.Black, 5, y);
+            g.DrawString("13. A coupon is not applied on a sale item.", policyFont, Brushes.Black, 5, y);
             y += 10;
-            g.DrawString("    then by quantity. On return or exchange, the", policyFont, Brushes.Black, 5, y);
+            g.DrawString("    On other items, a percent coupon replaces mall discount", policyFont, Brushes.Black, 5, y);
             y += 10;
-            g.DrawString("    same coupon splits again on items kept and", policyFont, Brushes.Black, 5, y);
+            g.DrawString("    and reward is added with it.", policyFont, Brushes.Black, 5, y);
+            y += 11;
+            g.DrawString("14. Reward or coupon discount is not applied", policyFont, Brushes.Black, 5, y);
             y += 10;
-            g.DrawString("    new items. A code with no amount still prints.", policyFont, Brushes.Black, 5, y);
+            g.DrawString("    on a sale item.", policyFont, Brushes.Black, 5, y);
             y += 16;
 
             // ===== BARCODE =====
@@ -2842,6 +2983,9 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
 
         private bool SaveSaleAndPrint()
         {
+            if (DraftBlocksBill(showMessage: true))
+                return false;
+
             if (dgvRight.Rows.Count == 0)
             {
                 MessageBox.Show("No items to save.");
@@ -2873,7 +3017,7 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                 {
                     existingPending.Stage = PendingSaleStage.PrintStarted;
                     PendingSaleStore.Save(existingPending);
-                    printDocument.Print();
+                    PrinterRouting.PrintReceiptOrReturn(printDocument);
                     PendingSaleStore.Clear();
                     MessageBox.Show("Order already saved. Reprint done ✅\nOrder ID: " + existingPending.OrderId);
                     ResetBill();
@@ -2912,7 +3056,7 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                     int orderId = InsertOrder(conn, transaction, customerId);
                     lastOrderId = orderId;
                     InsertOrderDetails(conn, transaction, orderId);
-                    if (rewardApplied && HasRewardApplicableRows())
+                    if (rewardApplied && HasNormalRewardItem())
                     {
                         MySqlCommand rewardCmd =
                             new MySqlCommand(@"
@@ -2940,7 +3084,7 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
 
                     try
                     {
-                        printDocument.Print();
+                        PrinterRouting.PrintReceiptOrReturn(printDocument);
                     }
                     catch (Exception printEx)
                     {
@@ -3193,7 +3337,7 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
 
                     pending.Stage = PendingSaleStage.PrintStarted;
                     PendingSaleStore.Save(pending);
-                    printDocument.Print();
+                    PrinterRouting.PrintReceiptOrReturn(printDocument);
                     PendingSaleStore.Clear();
                     MessageBox.Show("Reprint done ✅\nOrder ID: " + pending.OrderId);
                     ResetBill();
@@ -3472,13 +3616,18 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                 "@couponCode",
                 string.IsNullOrWhiteSpace(appliedCouponCode) ? DBNull.Value : appliedCouponCode);
 
+            // Percent coupon is already inside each unit's discount and net.
+            // Mark it allocated so a return refunds that same per-quantity
+            // share and does not cut a second bill-level coupon.
+            bool couponInsideEachUnit = SpecialPercentOwnsLines();
+
             cmd.Parameters.AddWithValue(
                 "@couponDiscount",
-                appliedCouponDiscount);
+                couponInsideEachUnit ? 0m : appliedCouponDiscount);
 
             cmd.Parameters.AddWithValue(
                 "@couponAllocated",
-                appliedCouponDiscount > 0 ? 1 : 0);
+                couponInsideEachUnit || appliedCouponDiscount > 0 ? 1 : 0);
 
             cmd.Parameters.AddWithValue(
                 "@createdBy",
@@ -3737,8 +3886,16 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
 
                 int.TryParse(row.Cells[4].Value?.ToString(), out int qty);
                 decimal.TryParse(row.Cells[8].Value?.ToString(), out decimal net);
-                quantities.Add(qty);
-                nets.Add(net);
+                if (IsManualDiscountRow(row))
+                {
+                    quantities.Add(0);
+                    nets.Add(0m);
+                }
+                else
+                {
+                    quantities.Add(qty);
+                    nets.Add(net);
+                }
             }
 
             if (appliedCouponDiscount <= 0 || quantities.Count == 0)
@@ -3775,10 +3932,39 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             MaybeCheckRewardDiscount();
         }
 
+        private void DgvRight_CellParsing(object sender, DataGridViewCellParsingEventArgs e)
+        {
+            if (e.ColumnIndex != 1)
+                return;
+
+            if (!decimal.TryParse(Convert.ToString(e.Value), out decimal discount))
+                return;
+
+            if (discount > 100m)
+            {
+                discount = 100m;
+                MessageBox.Show("Discount cannot be more than 100%.");
+            }
+            else if (discount < 0m)
+            {
+                discount = 0m;
+            }
+
+            e.Value = discount;
+            e.ParsingApplied = true;
+        }
+
         private void DgvRight_CellBeginEdit(object sender, DataGridViewCellCancelEventArgs e)
         {
             qtyBeforeEdit = null;
-            if (e.ColumnIndex != 4 || e.RowIndex < 0 || e.RowIndex >= dgvRight.Rows.Count)
+            discountBeforeEdit = null;
+            if (e.RowIndex < 0 || e.RowIndex >= dgvRight.Rows.Count)
+                return;
+
+            if (e.ColumnIndex == 1)
+                discountBeforeEdit = GetCellDecimal(dgvRight.Rows[e.RowIndex], 1);
+
+            if (e.ColumnIndex != 4)
                 return;
 
             if (int.TryParse(dgvRight.Rows[e.RowIndex].Cells[4].Value?.ToString(), out int qty))
@@ -3795,6 +3981,9 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                 DataGridViewRow row = dgvRight.Rows[e.RowIndex];
                 if (row.IsNewRow)
                     return;
+
+                if (e.ColumnIndex == 1)
+                    row.Cells[1].Value = ClampDiscount(GetCellDecimal(row, 1));
 
                 if (row.Cells[4].Value == null)
                 {
@@ -3890,42 +4079,79 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                     return;
                 }
 
-                decimal discount = GetCellDecimal(row, 1);
-                decimal rewardDiscount = rewardApplied ? rewardDiscountPercent : GetCellDecimal(row, "Reward_Discount");
-
-                // Typed percent replaces auto. The cell shows that percent plus reward,
-                // so leaving it unchanged must not add the reward a second time.
-                if (e.ColumnIndex == 1)
+                if (e.ColumnIndex != 1 && SpecialPercentOwnsLines())
                 {
-                    decimal manualBase = CouponSaleMath.ManualBaseFromDiscountEdit(
-                        discount,
-                        GetCellDecimal(row, "Manual_Discount"),
-                        rewardDiscount);
-                    if (manualBase <= 0)
+                    decimal couponPercent = CouponShownPercent();
+                    if (IsManualDiscountRow(row))
+                    {
+                        KeepSaleDiscountFixed(row);
+                    }
+                    else
+                    {
+                        decimal lineReward = ClampDiscount(RowRewardPercent(row));
+                        row.Cells["Manual_Discount"].Value = 0m;
+                        row.Cells["Reward_Discount"].Value = lineReward;
+                        row.Cells[1].Value = couponPercent;
+                    }
+                    ApplyLineAmountsToRow(row, price, gstPercent, GetCellDecimal(row, 1), qty);
+                    RecalculateTotals();
+                    if (e.ColumnIndex == 4)
+                        CheckRewardIfQuantityChanged(qty);
+                    return;
+                }
+
+                decimal typed = ClampDiscount(GetCellDecimal(row, 1));
+                bool editingDiscount = e.ColumnIndex == 1;
+                decimal rewardPart = rewardApplied ? rewardDiscountPercent : 0m;
+                decimal couponPart = SpecialPercentOwnsLines() ? specialCouponPercent : 0m;
+                bool wasManual = IsManualDiscountRow(row);
+                decimal storedManual = GetCellDecimal(row, "Manual_Discount");
+
+                if (editingDiscount)
+                {
+                    // A typed percent replaces mall, including 0. Reward and a percent
+                    // coupon stay on top, so the line cannot fall below those two.
+                    // Leaving a mall line unchanged does not lock it.
+                    bool overwrite = CouponSaleMath.ManualOverwrite(
+                        typed,
+                        discountBeforeEdit ?? typed,
+                        wasManual,
+                        storedManual,
+                        out decimal manualBase);
+
+                    if (!overwrite)
                     {
                         row.Cells["Discount_Manual"].Value = 0;
-                        SetDiscountBreakdown(row, refreshedAutoDiscount, 0, rewardDiscount);
+                        row.Cells["Auto_Discount"].Value = refreshedAutoDiscount;
+                        row.Cells["Manual_Discount"].Value = 0m;
+                        row.Cells["Reward_Discount"].Value = rewardPart;
+                        decimal mallPart = couponPart > 0m ? 0m : refreshedAutoDiscount;
+                        row.Cells[1].Value = ClampDiscount(mallPart + rewardPart + couponPart);
                     }
                     else
                     {
                         row.Cells["Discount_Manual"].Value = 1;
-                        SetDiscountBreakdown(row, 0, manualBase, rewardDiscount);
+                        row.Cells["Auto_Discount"].Value = 0m;
+                        row.Cells["Manual_Discount"].Value = manualBase;
+                        row.Cells["Reward_Discount"].Value = 0m;
+                        row.Cells[1].Value = manualBase;
                     }
-                    discount = GetCellDecimal(row, 1);
+
+                    ApplyLineAmountsToRow(row, price, gstPercent, GetCellDecimal(row, 1), qty);
+                    RecalculateTotals();
+                    return;
                 }
+
+                decimal rewardDiscount = rewardApplied ? rewardDiscountPercent : GetCellDecimal(row, "Reward_Discount");
+                bool isManual = IsManualDiscountRow(row);
+                if (isManual)
+                    KeepSaleDiscountFixed(row);
                 else
-                {
-                    bool isManual = IsManualDiscountRow(row);
+                    SetDiscountBreakdown(row, refreshedAutoDiscount, 0, rewardDiscount);
+                if (SpecialPercentOwnsLines() && !isManual)
+                    row.Cells[1].Value = CouponShownPercent();
 
-                    decimal manualDiscount = isManual ? GetCellDecimal(row, "Manual_Discount") : 0;
-                    if (isManual)
-                        SetDiscountBreakdown(row, 0, manualDiscount, rewardDiscount);
-                    else
-                        SetDiscountBreakdown(row, refreshedAutoDiscount, 0, rewardDiscount);
-                    discount = GetCellDecimal(row, 1);
-                }
-
-                ApplyLineAmountsToRow(row, price, gstPercent, discount, qty);
+                ApplyLineAmountsToRow(row, price, gstPercent, GetCellDecimal(row, 1), qty);
                 RecalculateTotals();
                 if (e.ColumnIndex == 4)
                     CheckRewardIfQuantityChanged(qty);
@@ -3981,6 +4207,8 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             itemsGrandTotal = 0;
             appliedCouponDiscount = 0;
             appliedCouponCode = "";
+            specialPercentActive = false;
+            specialCouponPercent = 0;
             ShowGrandTotal();
 
             txtMobile.Clear();
@@ -4018,6 +4246,8 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             itemsGrandTotal = 0;
             appliedCouponDiscount = 0;
             appliedCouponCode = "";
+            specialPercentActive = false;
+            specialCouponPercent = 0;
             ShowGrandTotal();
 
             txtMobile.Clear();
@@ -4047,6 +4277,9 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
 
         private bool ValidateBill()
         {
+            if (DraftBlocksBill(showMessage: true))
+                return false;
+
             // Always recompute from current lines before save/print checks.
             RecalculateTotals();
             EnsureAppliedRewardStillEligible();
@@ -4203,7 +4436,7 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             if (string.IsNullOrWhiteSpace(code))
                 return false;
 
-            if (!TryLoadCouponRecord(code, out _, out _, out _, out _, out _, out _, out bool found) || !found)
+            if (!TryLoadCouponRecord(code, out _, out _, out _, out _, out _, out _, out _, out _, out bool found, out _) || !found)
                 return false;
 
             if (txtCouponCode != null)
@@ -4220,6 +4453,22 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
 
         private bool ApplyValidatedCouponToTotals(bool showMessage)
         {
+            if (couponApplyBusy)
+                return true;
+
+            couponApplyBusy = true;
+            try
+            {
+                return ApplyValidatedCouponCore(showMessage);
+            }
+            finally
+            {
+                couponApplyBusy = false;
+            }
+        }
+
+        private bool ApplyValidatedCouponCore(bool showMessage)
+        {
             if (!CouponCalculations.IsOneCouponCode(txtCouponCode?.Text))
             {
                 ClearAppliedCouponState();
@@ -4227,7 +4476,7 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                     lblCoupon.Text = "One code";
                 UpdatePayableTotal();
                 if (showMessage)
-                    MessageBox.Show("Only one coupon code can be used on a bill.");
+                    MessageBox.Show("Ek bill par sirf ek coupon code lagega.");
                 return false;
             }
 
@@ -4247,18 +4496,29 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                     code,
                     out decimal minAmount,
                     out decimal discountAmount,
+                    out decimal discountPercent,
+                    out string discountType,
                     out DateTime from,
                     out DateTime to,
                     out bool active,
                     out int usesPerPhone,
-                    out bool found))
+                    out bool found,
+                    out bool forSpecial))
                 {
                     ClearAppliedCouponState();
                     UpdatePayableTotal();
                     if (showMessage)
-                        MessageBox.Show("Failed to check coupon.");
+                        MessageBox.Show("Coupon check nahi ho paya.");
                     return !showMessage;
                 }
+
+                bool percentOffer = string.Equals(discountType, "percent", StringComparison.OrdinalIgnoreCase);
+                decimal offerPercent = CouponSaleMath.CouponOfferPercent(
+                    discountType,
+                    discountPercent,
+                    discountAmount,
+                    minAmount);
+                _ = forSpecial;
 
                 CouponCheckResult result = CouponCalculations.Evaluate(
                     code,
@@ -4269,11 +4529,15 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                     active,
                     minAmount,
                     discountAmount,
-                    itemsGrandTotal);
+                    BillNetAtMallAndReward(),
+                    percentOffer ? discountPercent : 0m);
 
+                int redeemed = 0;
                 if (result.Found && result.Status == "Valid")
                 {
-                    CouponPhoneGateResult gate = CheckCouponPhone(code, usesPerPhone);
+                    // Coupon is checked on the mobile. A changed or cleared number
+                    // drops the coupon the same way it drops the reward.
+                    CouponPhoneGateResult gate = CheckCouponPhone(code, usesPerPhone, to, out redeemed);
                     if (!gate.Allowed)
                     {
                         ClearAppliedCouponState();
@@ -4312,12 +4576,38 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                 }
 
                 appliedCouponCode = result.Code;
-                appliedCouponDiscount = result.AppliedDiscount;
+                if (offerPercent > 0m)
+                {
+                    specialPercentActive = true;
+                    specialCouponPercent = ClampDiscount(offerPercent);
+                    appliedCouponDiscount = 0;
+                    ApplySpecialPercentToAllRows();
+                    SumItemTotalsFromGrid();
+                }
+                else
+                {
+                    if (specialPercentActive)
+                        RestoreMallLineDiscounts();
+                    specialPercentActive = false;
+                    specialCouponPercent = 0;
+                    appliedCouponDiscount = CouponCalculations.ClampRupeeDiscount(
+                        result.AppliedDiscount,
+                        NonSaleLineNet());
+                }
+
                 if (lblCoupon != null)
                 {
-                    lblCoupon.Text = appliedCouponDiscount > 0
-                        ? $"₹{appliedCouponDiscount:0.##} off"
-                        : result.Code;
+                    int allowedUses = CouponCustomerAccess.AllowedUses(usesPerPhone);
+                    int thisUse = redeemed + 1;
+                    string until = to > DateTime.MinValue ? " · until " + to.ToString("dd-MMM-yyyy") : "";
+                    string offer = specialPercentActive
+                        ? $"{specialCouponPercent:0.##}% off"
+                        : appliedCouponDiscount <= 0
+                            ? result.Code
+                            : result.DiscountPercent > 0
+                                ? $"{result.DiscountPercent:0.##}% · ₹{appliedCouponDiscount:0.##} off"
+                                : $"₹{appliedCouponDiscount:0.##} off";
+                    lblCoupon.Text = offer + " · " + thisUse + " of " + allowedUses + until;
                 }
 
                 UpdatePayableTotal();
@@ -4328,15 +4618,142 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                 ClearAppliedCouponState();
                 UpdatePayableTotal();
                 if (showMessage)
-                    MessageBox.Show("Failed to check coupon.\n" + ex.Message);
+                    MessageBox.Show("Coupon check nahi ho paya.\n" + ex.Message);
                 return !showMessage;
             }
         }
 
         private void ClearAppliedCouponState()
         {
+            bool restoreMall = specialPercentActive;
             appliedCouponCode = "";
             appliedCouponDiscount = 0;
+            specialPercentActive = false;
+            specialCouponPercent = 0;
+            if (restoreMall)
+                RestoreMallLineDiscounts();
+        }
+
+        private bool SpecialPercentOwnsLines()
+        {
+            return specialPercentActive && specialCouponPercent > 0m;
+        }
+
+        private decimal CouponShownPercent()
+        {
+            decimal reward = rewardApplied ? rewardDiscountPercent : 0m;
+            return ClampDiscount(CouponSaleMath.CouponLinePercent(specialCouponPercent, reward));
+        }
+
+        private decimal NonSaleLineNet()
+        {
+            if (dgvRight == null)
+                return 0m;
+
+            decimal total = 0m;
+            foreach (DataGridViewRow row in dgvRight.Rows)
+            {
+                if (row.IsNewRow || row.Cells[0].Value == null || IsManualDiscountRow(row))
+                    continue;
+                if (decimal.TryParse(row.Cells[8].Value?.ToString(), out decimal net))
+                    total += net;
+            }
+
+            return Round2(total);
+        }
+
+        /// <summary>
+        /// Minimum-purchase check uses mall plus reward, never the coupon percent
+        /// already written on the lines.
+        /// </summary>
+        private decimal BillNetAtMallAndReward()
+        {
+            if (dgvRight == null)
+                return itemsGrandTotal;
+
+            decimal total = 0m;
+            foreach (DataGridViewRow row in dgvRight.Rows)
+            {
+                if (row.IsNewRow || row.Cells[0].Value == null)
+                    continue;
+                if (!decimal.TryParse(row.Cells[3].Value?.ToString(), out decimal price) ||
+                    !int.TryParse(row.Cells[4].Value?.ToString(), out int qty) || qty <= 0 ||
+                    !decimal.TryParse(row.Cells["GSTPercent"].Value?.ToString(), out decimal gstPercent))
+                {
+                    continue;
+                }
+
+                decimal reward = IsManualDiscountRow(row)
+                    ? 0m
+                    : rewardApplied ? rewardDiscountPercent : GetCellDecimal(row, "Reward_Discount");
+                decimal percent = IsManualDiscountRow(row)
+                    ? ClampDiscount(GetCellDecimal(row, "Manual_Discount"))
+                    : ClampDiscount(GetCellDecimal(row, "Auto_Discount") + reward);
+                CalculateLineAmounts(price, gstPercent, percent, qty, out _, out _, out decimal net);
+                total += net;
+            }
+
+            return Round2(total);
+        }
+
+        private void ApplySpecialPercentToAllRows()
+        {
+            if (dgvRight == null)
+                return;
+
+            decimal percent = CouponShownPercent();
+            foreach (DataGridViewRow row in dgvRight.Rows)
+            {
+                if (row.IsNewRow || row.Cells[0].Value == null)
+                    continue;
+                if (!decimal.TryParse(row.Cells[3].Value?.ToString(), out decimal price) ||
+                    !int.TryParse(row.Cells[4].Value?.ToString(), out int qty) || qty <= 0 ||
+                    !decimal.TryParse(row.Cells["GSTPercent"].Value?.ToString(), out decimal gstPercent))
+                {
+                    continue;
+                }
+
+                if (IsManualDiscountRow(row))
+                {
+                    KeepSaleDiscountFixed(row);
+                    ApplyLineAmountsToRow(row, price, gstPercent, GetCellDecimal(row, 1), qty);
+                    continue;
+                }
+
+                decimal rewardPart = ClampDiscount(RowRewardPercent(row));
+                row.Cells["Manual_Discount"].Value = 0m;
+                row.Cells["Reward_Discount"].Value = rewardPart;
+                row.Cells[1].Value = percent;
+                ApplyLineAmountsToRow(row, price, gstPercent, GetCellDecimal(row, 1), qty);
+            }
+        }
+
+        private void RestoreMallLineDiscounts()
+        {
+            if (dgvRight == null)
+                return;
+
+            foreach (DataGridViewRow row in dgvRight.Rows)
+            {
+                if (row.IsNewRow || row.Cells[0].Value == null)
+                    continue;
+                if (!decimal.TryParse(row.Cells[3].Value?.ToString(), out decimal price) ||
+                    !int.TryParse(row.Cells[4].Value?.ToString(), out int qty) || qty <= 0 ||
+                    !decimal.TryParse(row.Cells["GSTPercent"].Value?.ToString(), out decimal gstPercent))
+                {
+                    continue;
+                }
+
+                decimal reward = rewardApplied ? rewardDiscountPercent : GetCellDecimal(row, "Reward_Discount");
+                if (IsManualDiscountRow(row))
+                    KeepSaleDiscountFixed(row);
+                else
+                    SetDiscountBreakdown(row, GetCellDecimal(row, "Auto_Discount"), 0, reward);
+
+                ApplyLineAmountsToRow(row, price, gstPercent, GetCellDecimal(row, 1), qty);
+            }
+
+            SumItemTotalsFromGrid();
         }
 
         private void UpdatePayableTotal()
@@ -4361,30 +4778,92 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
 
         private string BuildBillStepsText()
         {
-            var lines = new System.Collections.Generic.List<ReceiptBillBreakdown.Line>();
-            if (dgvRight == null)
-                return "";
+            return ReceiptCalculations.SaleSummaryText(ReadSaleCuts());
+        }
 
-            foreach (DataGridViewRow row in dgvRight.Rows)
+        private ReceiptCalculations.SaleCuts ReadSaleCuts()
+        {
+            decimal gross = 0m;
+            decimal mall = 0m;
+            decimal manual = 0m;
+            decimal rewardRupees = 0m;
+            decimal couponRupees = 0m;
+            decimal rewardPercent = 0m;
+            decimal manualPercent = 0m;
+            decimal mallPercent = 0m;
+            bool manualMixed = false;
+            bool mallMixed = false;
+
+            if (dgvRight != null)
             {
-                if (row.IsNewRow || row.Cells[0].Value == null)
-                    continue;
-                if (!decimal.TryParse(row.Cells[3].Value?.ToString(), out decimal price))
-                    continue;
-                if (!int.TryParse(row.Cells[4].Value?.ToString(), out int qty) || qty <= 0)
-                    continue;
+                foreach (DataGridViewRow row in dgvRight.Rows)
+                {
+                    if (row.IsNewRow || row.Cells[0].Value == null)
+                        continue;
+                    if (!decimal.TryParse(row.Cells[3].Value?.ToString(), out decimal price) ||
+                        !int.TryParse(row.Cells[4].Value?.ToString(), out int qty) || qty <= 0)
+                    {
+                        continue;
+                    }
 
-                bool manual = IsManualDiscountRow(row);
-                lines.Add(new ReceiptBillBreakdown.Line(
-                    price,
-                    qty,
-                    manual ? 0m : GetCellDecimal(row, "Auto_Discount"),
-                    manual ? GetCellDecimal(row, "Manual_Discount") : 0m,
-                    GetCellDecimal(row, "Reward_Discount"),
-                    manual));
+                    bool manualRow = IsManualDiscountRow(row);
+                    decimal rowReward = manualRow ? 0m : RowRewardPercent(row);
+                    if (rowReward > rewardPercent)
+                        rewardPercent = rowReward;
+                    bool coupon = SpecialPercentOwnsLines() && !manualRow;
+                    decimal rowManualPercent = manualRow ? GetCellDecimal(row, "Manual_Discount") : 0m;
+                    decimal rowMallPercent = manualRow || SpecialPercentOwnsLines() ? 0m : GetCellDecimal(row, "Auto_Discount");
+                    if (rowManualPercent > 0m)
+                    {
+                        if (manualPercent == 0m)
+                            manualPercent = rowManualPercent;
+                        else if (manualPercent != rowManualPercent)
+                            manualMixed = true;
+                    }
+                    if (rowMallPercent > 0m)
+                    {
+                        if (mallPercent == 0m)
+                            mallPercent = rowMallPercent;
+                        else if (mallPercent != rowMallPercent)
+                            mallMixed = true;
+                    }
+                    ReceiptCalculations.SplitLineCuts(
+                        price,
+                        qty,
+                        rowMallPercent,
+                        rowManualPercent,
+                        rowReward,
+                        coupon ? specialCouponPercent : 0m,
+                        out decimal rowGross,
+                        out _,
+                        out decimal rowMall,
+                        out decimal rowManual,
+                        out decimal rowRewardRupees,
+                        out decimal rowCoupon);
+                    gross += rowGross;
+                    mall += rowMall;
+                    manual += rowManual;
+                    rewardRupees += rowRewardRupees;
+                    couponRupees += rowCoupon;
+                }
             }
 
-            return ReceiptBillBreakdown.Build(lines, appliedCouponDiscount).Text;
+            bool percentCoupon = SpecialPercentOwnsLines();
+            decimal shownCoupon = percentCoupon ? couponRupees : appliedCouponDiscount;
+            return new ReceiptCalculations.SaleCuts
+            {
+                Gross = Round2(gross),
+                MallRupees = Round2(mall),
+                MallPercent = mallMixed ? 0m : mallPercent,
+                ManualRupees = Round2(manual),
+                ManualPercent = manualMixed ? 0m : manualPercent,
+                RewardPercent = rewardPercent,
+                RewardRupees = Round2(rewardRupees),
+                CouponCode = percentCoupon || appliedCouponDiscount > 0m ? appliedCouponCode : "",
+                CouponPercent = percentCoupon ? specialCouponPercent : 0m,
+                CouponRupees = Round2(shownCoupon),
+                Payable = grandTotal
+            };
         }
 
         private void ShowCouponOffOnEachItem()
@@ -4405,12 +4884,13 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             }
         }
 
-        private CouponPhoneGateResult CheckCouponPhone(string code, int usesPerPhone)
+        private CouponPhoneGateResult CheckCouponPhone(string code, int usesPerPhone, DateTime validTo, out int redeemed)
         {
             using var conn = DB.GetConnection();
             conn.Open();
             DB.EnsureCouponSchema(conn);
             CouponPhoneUse use = CouponCustomerAccess.ReadUse(conn, code, txtMobile?.Text);
+            redeemed = use.RedeemedCount;
             return CouponCustomerAccess.CheckAssignedUse(
                 code,
                 txtMobile?.Text,
@@ -4418,26 +4898,33 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                 use.PhoneIsAssigned,
                 usesPerPhone,
                 use.RedeemedCount,
-                use.SpecialOnly);
+                use.SpecialOnly,
+                validTo);
         }
 
         private bool TryLoadCouponRecord(
             string code,
             out decimal minAmount,
             out decimal discountAmount,
+            out decimal discountPercent,
+            out string discountType,
             out DateTime validFrom,
             out DateTime validTo,
             out bool isActive,
             out int usesPerPhone,
-            out bool found)
+            out bool found,
+            out bool forSpecial)
         {
             minAmount = 0;
             discountAmount = 0;
+            discountPercent = 0;
+            discountType = "fixed";
             validFrom = DateTime.MinValue;
             validTo = DateTime.MinValue;
             isActive = false;
             usesPerPhone = 1;
             found = false;
+            forSpecial = false;
 
             using var conn = DB.GetConnection();
             conn.Open();
@@ -4446,12 +4933,15 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             using var cmd = new MySqlCommand(@"
 SELECT min_purchase_amount,
        discount_amount,
+       discount_percent,
+       discount_type,
        DATE_FORMAT(valid_from, '%Y-%m-%d') AS valid_from,
        DATE_FORMAT(valid_to, '%Y-%m-%d') AS valid_to,
        is_active,
-       uses_per_phone
+       uses_per_phone,
+       IFNULL(for_special, 0) AS for_special
 FROM inv_coupons
-WHERE coupon_code=@code
+WHERE UPPER(coupon_code)=@code
 LIMIT 1", conn);
             cmd.Parameters.AddWithValue("@code", code);
 
@@ -4461,10 +4951,13 @@ LIMIT 1", conn);
 
             minAmount = CouponCalculations.ToAmount(reader["min_purchase_amount"]);
             discountAmount = CouponCalculations.ToAmount(reader["discount_amount"]);
+            discountPercent = CouponCalculations.ToAmount(reader["discount_percent"]);
+            discountType = reader["discount_type"]?.ToString() ?? "fixed";
             validFrom = CouponCalculations.ToDate(reader["valid_from"]);
             validTo = CouponCalculations.ToDate(reader["valid_to"]);
             isActive = CouponCalculations.ToBool(reader["is_active"]);
             usesPerPhone = CouponCustomerAccess.AllowedUses((int)CouponCalculations.ToAmount(reader["uses_per_phone"]));
+            forSpecial = CouponCalculations.ToBool(reader["for_special"]);
             found = true;
             return true;
         }
@@ -4523,13 +5016,27 @@ LIMIT 1", conn);
                 if (qty <= 0)
                     continue;
 
+                if (SpecialPercentOwnsLines())
+                {
+                    decimal couponPercent = CouponShownPercent();
+                    if (IsManualDiscountRow(row))
+                    {
+                        KeepSaleDiscountFixed(row);
+                    }
+                    else
+                    {
+                        decimal rewardPart = ClampDiscount(RowRewardPercent(row));
+                        row.Cells["Manual_Discount"].Value = 0m;
+                        row.Cells["Reward_Discount"].Value = rewardPart;
+                        row.Cells[1].Value = couponPercent;
+                    }
+                    ApplyLineAmountsToRow(row, price, gstPercent, GetCellDecimal(row, 1), qty);
+                    continue;
+                }
+
                 if (IsManualDiscountRow(row))
                 {
-                    SetDiscountBreakdown(
-                        row,
-                        0,
-                        GetCellDecimal(row, "Manual_Discount"),
-                        rewardApplied ? rewardDiscountPercent : GetCellDecimal(row, "Reward_Discount"));
+                    KeepSaleDiscountFixed(row);
                 }
                 else
                 {

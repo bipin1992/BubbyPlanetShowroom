@@ -17,6 +17,8 @@ namespace BubbyPlanetShowroom
         /// Refund for returning <paramref name="returnQty"/> units when
         /// <paramref name="netAmount"/> is the amount still left on the line
         /// for <c>qty - returned</c> remaining units.
+        /// That leftover was the bill's own split across those quantities,
+        /// so the refund is the same share and is not priced again.
         /// </summary>
         public static decimal CalculateLineRefund(int qty, int returned, decimal netAmount, int returnQty)
         {
@@ -309,6 +311,17 @@ namespace BubbyPlanetShowroom
                 ? net
                 : Round2((net * 100m) / (100m + gstPercent));
             gstAmount = Round2(net - taxable);
+        }
+
+        /// <summary>
+        /// Same reward total as the receipt screen: bills after the last reward,
+        /// plus this bill before the reward percent is added. Coupon is not part of it.
+        /// </summary>
+        public static decimal EligibleRewardPurchase(decimal previousPurchase, decimal currentBillBeforeReward)
+        {
+            if (previousPurchase < 0) previousPurchase = 0;
+            if (currentBillBeforeReward < 0) currentBillBeforeReward = 0;
+            return Round2(previousPurchase + currentBillBeforeReward);
         }
     }
 

@@ -895,5 +895,71 @@ namespace BubbyPlanetShowroom.Tests
             decimal value = ReturnCalculations.ExchangeTakenValue(249m, 0m, 10m, 1, 1, 0m);
             Assert.Equal(224.10m, value);
         }
+
+        [Fact]
+        public void EligibleRewardPurchase_AddsPreviousBillsAndThisBill()
+        {
+            decimal eligible = ReturnCalculations.EligibleRewardPurchase(8000m, 3000m);
+            Assert.Equal(11000.00m, eligible);
+        }
+
+        [Fact]
+        public void EligibleRewardPurchase_IgnoresNegativeParts()
+        {
+            decimal eligible = ReturnCalculations.EligibleRewardPurchase(-100m, 1500m);
+            Assert.Equal(1500.00m, eligible);
+        }
+
+        [Fact]
+        public void RewardExchangeLedger_MatchesReceiptLineMath()
+        {
+            // Normal item: auto 10% + reward 5% = 15%. Price is GST-inclusive.
+            ReturnCalculations.CalculateLineAmounts(1000m, 5m, 15m, 2,
+                out decimal rewardedTaxable, out decimal rewardedGst, out decimal rewardedGross, out decimal rewardedNet);
+            Assert.Equal(2000.00m, rewardedGross);
+            Assert.Equal(1700.00m, rewardedNet);
+            Assert.Equal(1619.05m, rewardedTaxable);
+            Assert.Equal(80.95m, rewardedGst);
+            Assert.Equal(rewardedNet, rewardedTaxable + rewardedGst);
+
+            // Same item before reward is accepted. This is the receipt "current bill" figure.
+            ReturnCalculations.CalculateLineAmounts(1000m, 5m, 10m, 2,
+                out _, out _, out _, out decimal beforeRewardNet);
+            Assert.Equal(1800.00m, beforeRewardNet);
+            Assert.Equal(100.00m, beforeRewardNet - rewardedNet);
+
+            // Sale discount stays put. Reward is not added on top.
+            ReturnCalculations.CalculateLineAmounts(500m, 12m, 20m, 1,
+                out decimal saleTaxable, out decimal saleGst, out _, out decimal saleNet);
+            Assert.Equal(400.00m, saleNet);
+            Assert.Equal(357.14m, saleTaxable);
+            Assert.Equal(42.86m, saleGst);
+            Assert.Equal(saleNet, saleTaxable + saleGst);
+
+            decimal currentBillBeforeReward = beforeRewardNet + saleNet;
+            Assert.Equal(2200.00m, currentBillBeforeReward);
+            // Coupon rupees are not added into the reward total.
+            decimal eligible = ReturnCalculations.EligibleRewardPurchase(8000m, currentBillBeforeReward);
+            Assert.Equal(10200.00m, eligible);
+
+            decimal payableNewItems = rewardedNet + saleNet;
+            Assert.Equal(2100.00m, payableNewItems);
+            ExchangeSummary collect = ReturnCalculations.CalculateExchange(1500m, payableNewItems);
+            Assert.Equal(600.00m, collect.BalanceDue);
+            Assert.Equal(0.00m, collect.Shortfall);
+            ExchangeSummary refund = ReturnCalculations.CalculateExchange(2500m, payableNewItems);
+            Assert.Equal(0.00m, refund.BalanceDue);
+            Assert.Equal(400.00m, refund.Shortfall);
+
+            // 70 + 40 cannot become 110. The line percent stops at 100.
+            decimal clamped = AutoDiscountHelper.ClampDiscount(70m + 40m);
+            Assert.Equal(100m, clamped);
+            ReturnCalculations.CalculateLineAmounts(200m, 18m, clamped, 1,
+                out decimal freeTaxable, out decimal freeGst, out decimal freeGross, out decimal freeNet);
+            Assert.Equal(200.00m, freeGross);
+            Assert.Equal(0.00m, freeNet);
+            Assert.Equal(0.00m, freeTaxable);
+            Assert.Equal(0.00m, freeGst);
+        }
     }
 }

@@ -60,6 +60,131 @@ namespace BubbyPlanetShowroom
             };
         }
 
+        public readonly struct SaleCuts
+        {
+            public decimal Gross { get; init; }
+            public decimal MallRupees { get; init; }
+            public decimal MallPercent { get; init; }
+            public decimal ManualRupees { get; init; }
+            public decimal ManualPercent { get; init; }
+            public decimal RewardPercent { get; init; }
+            public decimal RewardRupees { get; init; }
+            public string CouponCode { get; init; }
+            public decimal CouponPercent { get; init; }
+            public decimal CouponRupees { get; init; }
+            public decimal Payable { get; init; }
+        }
+
+        public static void SplitLineCuts(
+            decimal price,
+            int qty,
+            decimal mallPercent,
+            decimal manualPercent,
+            decimal rewardPercent,
+            decimal couponPercent,
+            out decimal gross,
+            out decimal net,
+            out decimal mallRupees,
+            out decimal manualRupees,
+            out decimal rewardRupees,
+            out decimal couponRupees)
+        {
+            if (qty < 0)
+                qty = 0;
+            mallPercent = NonNegative(mallPercent);
+            manualPercent = NonNegative(manualPercent);
+            rewardPercent = NonNegative(rewardPercent);
+            couponPercent = NonNegative(couponPercent);
+            decimal combined = mallPercent + manualPercent + rewardPercent + couponPercent;
+            if (combined > 100m)
+                combined = 100m;
+
+            gross = Round2(price * qty);
+            net = Round2((price - (price * combined / 100m)) * qty);
+            decimal cut = gross - net;
+            if (cut < 0m)
+                cut = 0m;
+
+            decimal weight = mallPercent + manualPercent + rewardPercent + couponPercent;
+            if (weight <= 0m || cut <= 0m)
+            {
+                mallRupees = 0m;
+                manualRupees = 0m;
+                rewardRupees = 0m;
+                couponRupees = 0m;
+                return;
+            }
+
+            mallRupees = Round2(cut * mallPercent / weight);
+            manualRupees = Round2(cut * manualPercent / weight);
+            rewardRupees = Round2(cut * rewardPercent / weight);
+            couponRupees = Round2(cut - mallRupees - manualRupees - rewardRupees);
+            if (couponPercent <= 0m)
+            {
+                if (rewardPercent > 0m)
+                    rewardRupees = Round2(rewardRupees + couponRupees);
+                else if (manualPercent > 0m)
+                    manualRupees = Round2(manualRupees + couponRupees);
+                else
+                    mallRupees = Round2(mallRupees + couponRupees);
+                couponRupees = 0m;
+            }
+        }
+
+        public static string[] SaleBillLines(SaleCuts cuts)
+        {
+            if (cuts.Gross <= 0m && cuts.Payable <= 0m)
+                return Array.Empty<string>();
+
+            var lines = new System.Collections.Generic.List<string>
+            {
+                "Gross: " + Money(cuts.Gross)
+            };
+            if (cuts.MallRupees > 0m)
+                lines.Add(CutLine("Mall discount", cuts.MallPercent, cuts.MallRupees));
+            if (cuts.ManualRupees > 0m)
+                lines.Add(CutLine("Manual discount", cuts.ManualPercent, cuts.ManualRupees));
+            if (cuts.RewardPercent > 0m || cuts.RewardRupees > 0m)
+                lines.Add("Reward (" + cuts.RewardPercent.ToString("0.##") + "%): -" + Money(cuts.RewardRupees));
+            if (!string.IsNullOrWhiteSpace(cuts.CouponCode) && (cuts.CouponRupees > 0m || cuts.CouponPercent > 0m))
+            {
+                string coupon = "Coupon " + CouponCalculations.NormalizeCode(cuts.CouponCode);
+                if (cuts.CouponPercent > 0m)
+                    coupon += " (" + cuts.CouponPercent.ToString("0.##") + "%)";
+                lines.Add(coupon + ": -" + Money(cuts.CouponRupees));
+            }
+            lines.Add("PAYABLE: " + Money(cuts.Payable));
+            return lines.ToArray();
+        }
+
+        private static string CutLine(string name, decimal percent, decimal rupees)
+        {
+            string label = name;
+            if (percent > 0m)
+                label += " (" + percent.ToString("0.##") + "%)";
+            return label + ": -" + Money(rupees);
+        }
+
+        public static string SaleSummaryText(SaleCuts cuts)
+        {
+            return string.Join("    ", SaleBillLines(cuts));
+        }
+
+        private static decimal NonNegative(decimal value)
+        {
+            return value < 0m ? 0m : value;
+        }
+
+        private static string Money(decimal value)
+        {
+            return value.ToString("0.00");
+        }
+
+        private static decimal Round2(decimal value)
+        {
+            return Math.Round(value, 2, MidpointRounding.AwayFromZero);
+        }
+
         public const string InstagramUrl = "https://www.instagram.com/bubbyplanet/";
 
         /// <summary>Extra paper height for the follow block under Thank you.</summary>

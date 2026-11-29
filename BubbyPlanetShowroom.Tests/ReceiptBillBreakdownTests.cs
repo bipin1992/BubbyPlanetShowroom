@@ -5,6 +5,56 @@ namespace BubbyPlanetShowroom.Tests
     public class ReceiptBillBreakdownTests
     {
         [Fact]
+        public void CouponPercentBill_PrintsCodeMallAndRewardSeparately()
+        {
+            ReceiptCalculations.SplitLineCuts(399m, 1, 0m, 0m, 0m, 20m, out decimal grossA, out decimal netA, out _, out _, out _, out decimal couponA);
+            ReceiptCalculations.SplitLineCuts(99m, 1, 0m, 0m, 0m, 20m, out decimal grossB, out decimal netB, out _, out _, out _, out decimal couponB);
+            Assert.Equal(79.80m, grossA - netA);
+            Assert.Equal(19.80m, grossB - netB);
+
+            string[] lines = ReceiptCalculations.SaleBillLines(new ReceiptCalculations.SaleCuts
+            {
+                Gross = grossA + grossB,
+                MallRupees = 0m,
+                CouponCode = "c50",
+                CouponPercent = 20m,
+                CouponRupees = couponA + couponB,
+                Payable = netA + netB
+            });
+
+            Assert.Contains("Gross: 498.00", lines);
+            Assert.Contains("Coupon C50 (20%): -99.60", lines);
+            Assert.Contains("PAYABLE: 398.40", lines);
+            Assert.DoesNotContain(lines, line => line.StartsWith("Reward"));
+        }
+
+        [Fact]
+        public void RewardAndCoupon_PrintTheirOwnRupees()
+        {
+            ReceiptCalculations.SplitLineCuts(
+                1000m, 1, 0m, 0m, 5m, 20m,
+                out decimal gross, out decimal net, out decimal mall, out _, out decimal reward, out decimal coupon);
+            Assert.Equal(0m, mall);
+            Assert.Equal(750m, net);
+            Assert.Equal(gross, net + reward + coupon);
+
+            string[] lines = ReceiptCalculations.SaleBillLines(new ReceiptCalculations.SaleCuts
+            {
+                Gross = gross,
+                RewardPercent = 5m,
+                RewardRupees = reward,
+                CouponCode = "C50",
+                CouponPercent = 20m,
+                CouponRupees = coupon,
+                Payable = net
+            });
+
+            Assert.Contains("Coupon C50 (20%): -200.00", lines);
+            Assert.Contains("Reward (5%): -50.00", lines);
+            Assert.Contains("PAYABLE: 750.00", lines);
+        }
+
+        [Fact]
         public void PlainBill_ShowsAmountThenSameGrandTotal()
         {
             ReceiptBillBreakdown.Totals bill = ReceiptBillBreakdown.Build(
@@ -41,9 +91,9 @@ namespace BubbyPlanetShowroom.Tests
 
             Assert.Equal(0m, bill.DiscountRupees);
             Assert.Equal(50m, bill.ManualRupees);
-            Assert.Equal(20m, bill.RewardRupees);
+            Assert.Equal(0m, bill.RewardRupees);
             Assert.Equal(20m, bill.CouponRupees);
-            Assert.Equal(110m, bill.GrandTotal);
+            Assert.Equal(130m, bill.GrandTotal);
             Assert.Equal(
                 bill.GrandTotal,
                 bill.NetTotal - bill.ManualRupees - bill.RewardRupees - bill.CouponRupees);
@@ -62,8 +112,8 @@ namespace BubbyPlanetShowroom.Tests
 
             Assert.Equal(20m, bill.DiscountRupees);
             Assert.Equal(100m, bill.ManualRupees);
-            Assert.Equal(50m, bill.RewardRupees);
-            Assert.Equal(980m, bill.GrandTotal);
+            Assert.Equal(0m, bill.RewardRupees);
+            Assert.Equal(1030m, bill.GrandTotal);
             Assert.Equal(
                 bill.GrandTotal,
                 bill.NetTotal - bill.DiscountRupees - bill.ManualRupees - bill.RewardRupees - bill.CouponRupees);
@@ -78,8 +128,8 @@ namespace BubbyPlanetShowroom.Tests
 
             Assert.Equal(2360m, bill.NetTotal);
             Assert.Equal(236m, bill.ManualRupees);
-            Assert.Equal(118m, bill.RewardRupees);
-            Assert.Equal(1956m, bill.GrandTotal);
+            Assert.Equal(0m, bill.RewardRupees);
+            Assert.Equal(2074m, bill.GrandTotal);
         }
 
         [Fact]

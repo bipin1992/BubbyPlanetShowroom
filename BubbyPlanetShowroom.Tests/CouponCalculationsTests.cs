@@ -44,6 +44,38 @@ namespace BubbyPlanetShowroom.Tests
             Assert.False(CouponCalculations.IsWithinValidity(new DateTime(2026, 10, 19), from, to));
         }
 
+        [Theory]
+        [InlineData("2026-10-25", false, "Upcoming")]
+        [InlineData("2026-10-26", true, "Valid")]
+        [InlineData("2026-10-27", true, "Valid")]
+        [InlineData("2026-10-28", true, "Valid")]
+        [InlineData("2026-10-29", false, "Expired")]
+        public void Evaluate_Oct26To28_AppliesOnlyInsideThatRange(string today, bool applied, string status)
+        {
+            DateTime from = new DateTime(2026, 10, 26);
+            DateTime to = new DateTime(2026, 10, 28);
+            DateTime day = DateTime.Parse(today);
+
+            Assert.Equal(applied, CouponCalculations.IsWithinValidity(day, from, to));
+
+            CouponCheckResult result = CouponCalculations.Evaluate(
+                "FEST",
+                true,
+                day,
+                from,
+                to,
+                true,
+                0m,
+                0m,
+                1000m,
+                20m);
+
+            Assert.Equal(applied, result.Applied);
+            Assert.Equal(status, result.Status);
+            if (!applied)
+                Assert.Equal(0m, result.AppliedDiscount);
+        }
+
         [Fact]
         public void Evaluate_ExpiredCoupon_DoesNotApplyEvenIfMinMet()
         {
@@ -60,7 +92,7 @@ namespace BubbyPlanetShowroom.Tests
             Assert.False(result.Applied);
             Assert.Equal("Expired", result.Status);
             Assert.Equal(0m, result.AppliedDiscount);
-            Assert.Contains("expired", result.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("khatam", result.Message, StringComparison.OrdinalIgnoreCase);
         }
 
         [Fact]
@@ -151,13 +183,13 @@ namespace BubbyPlanetShowroom.Tests
                 "NOPE", false, DateTime.Today, DateTime.Today, DateTime.Today, true, 999, 100, 2000);
             Assert.False(result.Found);
             Assert.False(result.Applied);
-            Assert.Contains("not found", result.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("nahi mila", result.Message, StringComparison.OrdinalIgnoreCase);
         }
 
         [Theory]
-        [InlineData("2026-10-01", "2026-09-01", "2026-09-30", true, "expired")]
-        [InlineData("2026-08-31", "2026-09-01", "2026-09-30", true, "not valid yet")]
-        [InlineData("2026-09-16", "2026-09-01", "2026-09-30", false, "inactive")]
+        [InlineData("2026-10-01", "2026-09-01", "2026-09-30", true, "khatam")]
+        [InlineData("2026-08-31", "2026-09-01", "2026-09-30", true, "shuru nahi")]
+        [InlineData("2026-09-16", "2026-09-01", "2026-09-30", false, "band hai")]
         public void Evaluate_RejectsDateOrActiveBeforeMinAmount(
             string today,
             string from,
@@ -195,7 +227,7 @@ namespace BubbyPlanetShowroom.Tests
                 500m);
             Assert.True(result.Found);
             Assert.False(result.Applied);
-            Assert.Contains("minimum purchase", result.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("kam se kam", result.Message, StringComparison.OrdinalIgnoreCase);
             Assert.Equal(0m, result.AppliedDiscount);
         }
 
@@ -216,6 +248,35 @@ namespace BubbyPlanetShowroom.Tests
             Assert.Equal("BUBBY100", result.Code);
             Assert.Equal(100m, result.AppliedDiscount);
             Assert.Equal(1400m, CouponCalculations.PayableAfterCoupon(1500m, result.AppliedDiscount));
+        }
+
+        [Fact]
+        public void PercentDiscount_TwentyPercentOfTheBill()
+        {
+            Assert.Equal(200m, CouponCalculations.PercentDiscount(20m, 1000m));
+            Assert.Equal(20m, CouponCalculations.PercentDiscount(20m, 100m));
+            Assert.Equal(0m, CouponCalculations.PercentDiscount(20m, 0m));
+        }
+
+        [Fact]
+        public void Evaluate_PercentCoupon_AppliesWithoutMinimum()
+        {
+            CouponCheckResult result = CouponCalculations.Evaluate(
+                "OFF20",
+                true,
+                new DateTime(2026, 10, 18),
+                new DateTime(2026, 10, 1),
+                new DateTime(2026, 10, 31),
+                true,
+                1000m,
+                0m,
+                800m,
+                20m);
+            Assert.True(result.Applied);
+            Assert.Equal(0m, result.MinPurchaseAmount);
+            Assert.Equal(20m, result.DiscountPercent);
+            Assert.Equal(160m, result.AppliedDiscount);
+            Assert.Equal(640m, CouponCalculations.PayableAfterCoupon(800m, result.AppliedDiscount));
         }
 
         [Fact]

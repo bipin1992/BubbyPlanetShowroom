@@ -79,18 +79,81 @@ namespace BubbyPlanetShowroom
         }
 
         /// <summary>
-        /// One line percent. A typed manual percent replaces auto.
-        /// Reward is added on top of whichever base is active.
+        /// One line percent. A typed sale percent stays as typed.
+        /// Reward is added only on a line that was not typed over.
         /// </summary>
         public static decimal LinePercent(decimal auto, decimal manual, decimal reward, bool manualRow)
         {
-            decimal basePercent = manualRow ? Math.Max(0m, manual) : Math.Max(0m, auto);
-            return ClampPercent(basePercent + Math.Max(0m, reward));
+            if (manualRow)
+                return ClampPercent(Math.Max(0m, manual));
+            return ClampPercent(Math.Max(0m, auto) + Math.Max(0m, reward));
         }
 
         /// <summary>
-        /// Discount % shows base + reward. Leaving that cell must not add reward again.
-        /// A new number is a new manual base. Zero clears the manual lock.
+        /// Percent written on the coupon. A fixed offer uses rupees / minimum purchase,
+        /// so ₹100 off on ₹1000 is 10%. Zero when that rate cannot be known.
+        /// </summary>
+        public static decimal CouponOfferPercent(
+            string? discountType,
+            decimal discountPercent,
+            decimal discountAmount,
+            decimal minPurchaseAmount)
+        {
+            if (string.Equals(discountType, "percent", StringComparison.OrdinalIgnoreCase))
+                return ClampPercent(discountPercent);
+            if (discountAmount <= 0m || minPurchaseAmount <= 0m)
+                return 0m;
+            return ClampPercent(discountAmount * 100m / minPurchaseAmount);
+        }
+
+        /// <summary>
+        /// Valid coupon percent replaces mall. Reward stays added on top.
+        /// </summary>
+        public static decimal CouponLinePercent(decimal couponPercent, decimal rewardPercent)
+        {
+            return ClampPercent(Math.Max(0m, couponPercent) + Math.Max(0m, rewardPercent));
+        }
+
+        public static bool SpecialPercentReplacesLineDiscount(bool forSpecial, string? discountType, decimal discountPercent)
+        {
+            return forSpecial
+                && discountPercent > 0m
+                && string.Equals(discountType, "percent", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static decimal SpecialPercentLine(decimal couponPercent, decimal rewardPercent)
+        {
+            return CouponLinePercent(couponPercent, rewardPercent);
+        }
+
+        /// <summary>
+        /// A changed discount replaces mall on that item. Zero is a real manual percent,
+        /// so mall does not come back. Leaving an untouched mall line does not lock it.
+        /// </summary>
+        public static bool ManualOverwrite(
+            decimal typedPercent,
+            decimal shownBefore,
+            bool wasManual,
+            decimal storedManual,
+            out decimal manualPercent)
+        {
+            decimal typed = ClampPercent(typedPercent);
+            decimal before = ClampPercent(shownBefore);
+            if (typed == before && !wasManual)
+            {
+                manualPercent = 0m;
+                return false;
+            }
+
+            manualPercent = typed == before
+                ? ClampPercent(Math.Max(0m, storedManual))
+                : typed;
+            return true;
+        }
+
+        /// <summary>
+        /// Manual percent implied by a typed discount. Zero stays zero.
+        /// Typing the already shown total (stored + reward) keeps the stored manual.
         /// </summary>
         public static decimal ManualBaseFromDiscountEdit(decimal typedPercent, decimal storedManual, decimal rewardPercent)
         {

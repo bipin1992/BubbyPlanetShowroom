@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Xunit;
 
 namespace BubbyPlanetShowroom.Tests
@@ -122,6 +123,31 @@ namespace BubbyPlanetShowroom.Tests
         }
 
         [Fact]
+        public void CheckDateAndUses_BlocksAfterTheSavedLimitAndOutsideTheDates()
+        {
+            DateTime today = new DateTime(2026, 10, 18);
+            DateTime from = new DateTime(2026, 10, 1);
+            DateTime until = new DateTime(2026, 10, 31);
+
+            CouponPhoneGateResult second = CouponCustomerAccess.CheckDateAndUses(
+                "C50", today, from, until, true, 2, 1);
+            Assert.True(second.Allowed);
+
+            CouponPhoneGateResult third = CouponCustomerAccess.CheckDateAndUses(
+                "C50", today, from, until, true, 2, 2);
+            Assert.False(third.Allowed);
+            Assert.Equal("Already used", third.Status);
+            Assert.Contains("2 mein se 2", third.Message);
+            Assert.Contains("31-Oct-2026", third.Message);
+
+            CouponPhoneGateResult expired = CouponCustomerAccess.CheckDateAndUses(
+                "C50", new DateTime(2026, 11, 1), from, until, true, 2, 0);
+            Assert.False(expired.Allowed);
+            Assert.Equal("Expired", expired.Status);
+            Assert.Contains("tak valid", expired.Message);
+        }
+
+        [Fact]
         public void UsesLeft_TreatsZeroLimitAsOne()
         {
             Assert.Equal(1, CouponCustomerAccess.AllowedUses(0));
@@ -160,6 +186,69 @@ namespace BubbyPlanetShowroom.Tests
             Assert.Equal(100, top1000.Length);
             Assert.Equal(991, top1000[99].From);
             Assert.Equal(1000, top1000[99].To);
+        }
+
+        [Fact]
+        public void ClipRankRange_KeepsATypedSliceOfTheList()
+        {
+            (bool firstFound, int firstFrom, int firstTo) = CouponCustomerAccess.ClipRankRange(1, 51, 1000);
+            Assert.True(firstFound);
+            Assert.Equal(1, firstFrom);
+            Assert.Equal(51, firstTo);
+
+            (bool secondFound, int secondFrom, int secondTo) = CouponCustomerAccess.ClipRankRange(52, 101, 1000);
+            Assert.True(secondFound);
+            Assert.Equal(52, secondFrom);
+            Assert.Equal(101, secondTo);
+
+            (bool pastFound, _, _) = CouponCustomerAccess.ClipRankRange(52, 101, 40);
+            Assert.False(pastFound);
+
+            (bool visibleSlice, _, _) = CouponCustomerAccess.ClipRankRange(51, 100, 50);
+            Assert.False(visibleSlice);
+
+            (bool fullList, int sliceFrom, int sliceTo) = CouponCustomerAccess.ClipRankRange(51, 100, 1202);
+            Assert.True(fullList);
+            Assert.Equal(51, sliceFrom);
+            Assert.Equal(100, sliceTo);
+
+            (bool wideFound, int wideFrom, int wideTo) = CouponCustomerAccess.ClipRankRange(1, 5000, 100);
+            Assert.True(wideFound);
+            Assert.Equal(1, wideFrom);
+            Assert.Equal(100, wideTo);
+
+            (bool backwardsFound, _, _) = CouponCustomerAccess.ClipRankRange(80, 10, 1000);
+            Assert.False(backwardsFound);
+        }
+
+        [Fact]
+        public void CustomersAlreadyHoldingACoupon_BlocksASecondCoupon()
+        {
+            var held = new Dictionary<string, string>
+            {
+                ["1000000034"] = "C50",
+                ["1000000041"] = "c50"
+            };
+            var names = new Dictionary<string, string>
+            {
+                ["1000000034"] = "Anjali singh"
+            };
+
+            List<CouponCustomerAccess.HeldCoupon> clear = CouponCustomerAccess.CustomersAlreadyHoldingACoupon(
+                new[] { "1000000907" }, held, names);
+            Assert.Empty(clear);
+
+            List<CouponCustomerAccess.HeldCoupon> taken = CouponCustomerAccess.CustomersAlreadyHoldingACoupon(
+                new[] { "1000000034", "1000000034", "1000000041", "1000000907" }, held, names);
+            Assert.Equal(2, taken.Count);
+            Assert.Equal("Anjali singh", taken[0].CustomerName);
+            Assert.Equal("C50", taken[0].Code);
+            Assert.Equal("C50", taken[1].Code);
+
+            string message = CouponCustomerAccess.BlockedBecauseAlreadyAssigned(taken);
+            Assert.Contains("Nothing was assigned", message);
+            Assert.Contains("1000000034", message);
+            Assert.Contains("C50", message);
         }
 
         [Fact]

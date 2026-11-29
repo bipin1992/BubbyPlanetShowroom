@@ -12,6 +12,7 @@ namespace BubbyPlanetShowroom
         public string Status { get; init; } = "";
         public decimal MinPurchaseAmount { get; init; }
         public decimal DiscountAmount { get; init; }
+        public decimal DiscountPercent { get; init; }
         public decimal AppliedDiscount { get; init; }
         public string Message { get; init; } = "";
     }
@@ -54,6 +55,19 @@ namespace BubbyPlanetShowroom
             if (discountAmount <= 0m || payableAmount <= 0m)
                 return 0m;
             return Math.Min(discountAmount, payableAmount);
+        }
+
+        /// <summary>
+        /// Percent coupons have no minimum. 20% of 1000 is 200, and the rupees never exceed the bill.
+        /// </summary>
+        public static decimal PercentDiscount(decimal discountPercent, decimal payableAmount)
+        {
+            if (discountPercent <= 0m || payableAmount <= 0m)
+                return 0m;
+            if (discountPercent > 100m)
+                discountPercent = 100m;
+            decimal rupees = Round2(payableAmount * discountPercent / 100m);
+            return ClampRupeeDiscount(rupees, payableAmount);
         }
 
         public static decimal ExtraPercentFromRupeeDiscount(decimal discountAmount, decimal originalGross)
@@ -302,7 +316,8 @@ namespace BubbyPlanetShowroom
             bool isActive,
             decimal minPurchaseAmount,
             decimal discountAmount,
-            decimal grandTotal)
+            decimal grandTotal,
+            decimal discountPercent = 0m)
         {
             string normalized = NormalizeCode(code);
             if (string.IsNullOrWhiteSpace(normalized))
@@ -315,7 +330,7 @@ namespace BubbyPlanetShowroom
                     Code = normalized,
                     Found = false,
                     Status = "Invalid",
-                    Message = $"Coupon {normalized} not found."
+                    Message = $"Coupon {normalized} nahi mila."
                 };
             }
 
@@ -325,16 +340,6 @@ namespace BubbyPlanetShowroom
 
             if (status != "Valid")
             {
-                string window =
-                    $"{CalendarDate(validFrom):dd-MMM-yyyy} to {CalendarDate(validTo):dd-MMM-yyyy}";
-                string todayText = $"{CalendarDate(today):dd-MMM-yyyy}";
-                string message = status switch
-                {
-                    "Expired" => $"Coupon {normalized} is expired.\nValid: {window}\nToday: {todayText}",
-                    "Upcoming" => $"Coupon {normalized} is not valid yet.\nValid: {window}\nToday: {todayText}",
-                    "Inactive" => $"Coupon {normalized} is inactive.",
-                    _ => $"Coupon {normalized} is not valid.\nValid: {window}\nToday: {todayText}"
-                };
                 return new CouponCheckResult
                 {
                     Found = true,
@@ -342,11 +347,13 @@ namespace BubbyPlanetShowroom
                     Status = status,
                     MinPurchaseAmount = minPurchaseAmount,
                     DiscountAmount = discountAmount,
-                    Message = message
+                    Message = WindowMessage(normalized, status, validFrom, validTo, today)
                 };
             }
 
-            if (!MeetsMinimumPurchase(grandTotal, minPurchaseAmount))
+            bool percentOffer = discountPercent > 0m;
+            decimal minRequired = percentOffer ? 0m : minPurchaseAmount;
+            if (!MeetsMinimumPurchase(grandTotal, minRequired))
             {
                 return new CouponCheckResult
                 {
@@ -355,19 +362,22 @@ namespace BubbyPlanetShowroom
                     Status = status,
                     MinPurchaseAmount = minPurchaseAmount,
                     DiscountAmount = discountAmount,
-                    Message = $"Coupon {normalized} needs minimum purchase of {minPurchaseAmount:0.00}. Current bill: {grandTotal:0.00}."
+                    Message = $"Coupon {normalized} ke liye kam se kam {minPurchaseAmount:0.00} ki kharid chahiye. Is bill par {grandTotal:0.00} hai."
                 };
             }
 
-            decimal applied = ClampRupeeDiscount(discountAmount, grandTotal);
+            decimal applied = percentOffer
+                ? PercentDiscount(discountPercent, grandTotal)
+                : ClampRupeeDiscount(discountAmount, grandTotal);
             return new CouponCheckResult
             {
                 Found = true,
                 Applied = true,
                 Code = normalized,
                 Status = status,
-                MinPurchaseAmount = minPurchaseAmount,
+                MinPurchaseAmount = percentOffer ? 0m : minPurchaseAmount,
                 DiscountAmount = discountAmount,
+                DiscountPercent = percentOffer ? discountPercent : 0m,
                 AppliedDiscount = applied
             };
         }
@@ -450,6 +460,25 @@ namespace BubbyPlanetShowroom
             if (from == DateTime.MinValue || to == DateTime.MinValue)
                 return false;
             return day >= from && day <= to;
+        }
+
+        public static string WindowMessage(
+            string code,
+            string status,
+            DateTime validFrom,
+            DateTime validTo,
+            DateTime today)
+        {
+            string window =
+                $"{CalendarDate(validFrom):dd-MMM-yyyy} to {CalendarDate(validTo):dd-MMM-yyyy}";
+            string todayText = $"{CalendarDate(today):dd-MMM-yyyy}";
+            return status switch
+            {
+                "Expired" => $"Coupon {code} khatam ho chuka hai.\n{CalendarDate(validTo):dd-MMM-yyyy} tak valid tha.\nValid: {window}\nAaj: {todayText}",
+                "Upcoming" => $"Coupon {code} abhi shuru nahi hua.\nValid: {window}\nAaj: {todayText}",
+                "Inactive" => $"Coupon {code} band hai.",
+                _ => $"Coupon {code} valid nahi hai.\n{CalendarDate(validTo):dd-MMM-yyyy} tak valid hai.\nValid: {window}\nAaj: {todayText}"
+            };
         }
 
         public static string StatusOn(DateTime today, DateTime validFrom, DateTime validTo, bool isActive)

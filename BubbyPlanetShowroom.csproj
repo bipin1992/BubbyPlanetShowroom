@@ -19,8 +19,11 @@
 
   <ItemGroup>
     <Compile Remove="BubbyPlanetShowroom.Tests\**" />
+    <Compile Remove="_agentout\**" />
     <EmbeddedResource Remove="BubbyPlanetShowroom.Tests\**" />
+    <EmbeddedResource Remove="_agentout\**" />
     <None Remove="BubbyPlanetShowroom.Tests\**" />
+    <None Remove="_agentout\**" />
   </ItemGroup>
 
 

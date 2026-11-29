@@ -73,8 +73,18 @@ namespace BubbyPlanetShowroom.Tests
                 new DateTime(2026, 10, 1), new DateTime(2026, 10, 31),
                 true, 0m, couponRupees, items);
             decimal applied = check.Applied ? check.AppliedDiscount : 0m;
+            decimal eligible = 0m;
+            int[] qty = QtyOf(lines);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (lines[i].ManualRow)
+                    qty[i] = 0;
+                else
+                    eligible += nets[i];
+            }
+            applied = CouponCalculations.ClampRupeeDiscount(applied, eligible);
             decimal payable = CouponCalculations.PayableAfterCoupon(items, applied);
-            decimal[] shares = CouponCalculations.AllocateEvenByItem(applied, QtyOf(lines), nets);
+            decimal[] shares = CouponCalculations.AllocateEvenByItem(applied, qty, nets);
 
             decimal savedTax = 0m;
             decimal savedGst = 0m;
@@ -146,16 +156,16 @@ namespace BubbyPlanetShowroom.Tests
 
             plain.Reward = 10m;
             Settled manualAndReward = Checkout(new[] { plain }, "SAVE20", 20m);
-            Assert.Equal(130m, manualAndReward.ItemsBeforeCoupon);
-            Assert.Equal(110m, manualAndReward.Payable);
-            Assert.Equal(110m, manualAndReward.Taxable + manualAndReward.Gst);
-            Assert.Equal(30m, manualAndReward.Profit);
-            Assert.Equal(110m, ClosingCashCalculations.CashBillContribution(manualAndReward.Payable));
-            Assert.Equal(-10m, ChangeDue(100m, manualAndReward.Payable));
+            Assert.Equal(150m, manualAndReward.ItemsBeforeCoupon);
+            Assert.Equal(150m, manualAndReward.Payable);
+            Assert.Equal(150m, manualAndReward.Taxable + manualAndReward.Gst);
+            Assert.Equal(70m, manualAndReward.Profit);
+            Assert.Equal(150m, ClosingCashCalculations.CashBillContribution(manualAndReward.Payable));
+            Assert.Equal(-50m, ChangeDue(100m, manualAndReward.Payable));
 
             plain.Reward = 0m;
             Settled rewardOff = Checkout(new[] { plain }, "SAVE20", 20m);
-            Assert.Equal(130m, rewardOff.Payable);
+            Assert.Equal(150m, rewardOff.Payable);
 
             Assert.Equal(0m, CouponSaleMath.ManualBaseFromDiscountEdit(0m, 25m, 10m));
             Assert.Equal(25m, CouponSaleMath.ManualBaseFromDiscountEdit(35m, 25m, 10m));
@@ -174,12 +184,12 @@ namespace BubbyPlanetShowroom.Tests
                 50m);
 
             decimal percent = CouponSaleMath.LinePercent(0m, 10m, 5m, true);
-            Assert.Equal(15m, percent);
+            Assert.Equal(10m, percent);
             Assert.Equal(bill.Payable, bill.Taxable + bill.Gst);
-            Assert.Equal(2006m, bill.ItemsBeforeCoupon);
-            Assert.Equal(1956m, bill.Payable);
-            Assert.Equal(978m, ReturnCalculations.CalculateLineRefund(2, 0, bill.Nets[0], 1));
-            Assert.Equal(1956m, SellingCalculations.BilledSaleTotal(bill.Payable));
+            Assert.Equal(2124m, bill.ItemsBeforeCoupon);
+            Assert.Equal(2124m, bill.Payable);
+            Assert.Equal(1062m, ReturnCalculations.CalculateLineRefund(2, 0, bill.Nets[0], 1));
+            Assert.Equal(2124m, SellingCalculations.BilledSaleTotal(bill.Payable));
             Assert.Equal(0m, ClosingCashCalculations.SettlementEffectOnDrawer(
                 "refund", "Cash", 978m, Today, Today, "Cash"));
         }
@@ -216,7 +226,7 @@ namespace BubbyPlanetShowroom.Tests
         }
 
         [Fact]
-        public void ManualDiscount_StillTakesReward_CouponSplitsBothLines()
+        public void ManualDiscount_StaysFixed_CouponCutsOnlyTheOtherLine()
         {
             Settled bill = Checkout(
                 new[]
@@ -227,12 +237,12 @@ namespace BubbyPlanetShowroom.Tests
                 "SAVE100",
                 100m);
 
-            Assert.Equal(1600m, bill.ItemsBeforeCoupon);
-            Assert.Equal(1500m, bill.Payable);
-            Assert.Equal(650m, bill.Nets[0]);
-            Assert.Equal(850m, bill.Nets[1]);
-            Assert.Equal(700m, bill.Profit);
-            Assert.Equal(850m, ReturnCalculations.CalculateLineRefund(1, 0, bill.Nets[1], 1));
+            Assert.Equal(1700m, bill.ItemsBeforeCoupon);
+            Assert.Equal(1600m, bill.Payable);
+            Assert.Equal(800m, bill.Nets[0]);
+            Assert.Equal(800m, bill.Nets[1]);
+            Assert.Equal(800m, bill.Profit);
+            Assert.Equal(800m, ReturnCalculations.CalculateLineRefund(1, 0, bill.Nets[1], 1));
         }
 
         [Fact]
