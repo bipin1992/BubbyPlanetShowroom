@@ -6,6 +6,6 @@ namespace BubbyPlanetShowroom
     /// </summary>
     public static class Testing
     {
-        public static bool Enabled { get; set; } = true;
+        public static bool Enabled { get; set; } = false;
     }
 }
