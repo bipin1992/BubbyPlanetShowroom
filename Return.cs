@@ -997,6 +997,28 @@ namespace BubbyPlanetShowroom
             return Round2(total);
         }
 
+        /// <summary>
+        /// Value leaving the bill, in the same rupees the reward total uses.
+        /// Coupon already inside the line net stays there. The extra coupon
+        /// add-back used for an equal exchange is not part of this.
+        /// </summary>
+        private decimal RewardReturnAmount()
+        {
+            decimal total = 0;
+            if (!grid.Columns.Contains("Refund"))
+                return 0;
+
+            foreach (DataGridViewRow row in grid.Rows)
+            {
+                if (row.IsNewRow)
+                    continue;
+                if (decimal.TryParse(row.Cells["Refund"].Value?.ToString(), out decimal val))
+                    total += val;
+            }
+
+            return Round2(total);
+        }
+
         private decimal CouponShareOnReturnedUnits(DataGridViewRow row)
         {
             if (!grid.Columns.Contains("coupon_share"))
@@ -1063,6 +1085,7 @@ namespace BubbyPlanetShowroom
         {
             public string Phone { get; init; } = "";
             public decimal PreviousPurchase { get; init; }
+            public decimal ReturnAmount { get; init; }
             public decimal ExchangeBeforeReward { get; init; }
             public decimal EligiblePurchase { get; init; }
             public decimal Percent { get; init; }
@@ -1072,7 +1095,8 @@ namespace BubbyPlanetShowroom
 
         /// <summary>
         /// Same reward check as the receipt screen. The mobile is already on the bill.
-        /// New items are the current bill. Coupon is not part of this total.
+        /// New items are the current bill. The value being returned is subtracted.
+        /// Coupon is not part of this total.
         /// </summary>
         private void SyncExchangeReward()
         {
@@ -1139,16 +1163,21 @@ namespace BubbyPlanetShowroom
                 DB.EnsureSpecialCustomerSchema(conn);
 
                 int rewardLastOrderId = 0;
+                decimal returnAdjust = 0;
                 using (var customerCmd = new MySqlCommand(@"
-                    SELECT IFNULL(reward_last_order_id, 0)
+                    SELECT IFNULL(reward_last_order_id, 0),
+                           IFNULL(reward_return_adjust, 0)
                     FROM inv_customers
                     WHERE phone=@phone
                     LIMIT 1", conn))
                 {
                     customerCmd.Parameters.AddWithValue("@phone", phone);
-                    object? last = customerCmd.ExecuteScalar();
-                    if (last != null && last != DBNull.Value)
-                        rewardLastOrderId = Convert.ToInt32(last);
+                    using var reader = customerCmd.ExecuteReader();
+                    if (reader.Read())
+                    {
+                        rewardLastOrderId = Convert.ToInt32(reader.GetValue(0));
+                        returnAdjust = Convert.ToDecimal(reader.GetValue(1));
+                    }
                 }
 
                 decimal previousPurchase;
@@ -1161,12 +1190,14 @@ namespace BubbyPlanetShowroom
                 {
                     sumCmd.Parameters.AddWithValue("@phone", phone);
                     sumCmd.Parameters.AddWithValue("@lastRewardOrderId", rewardLastOrderId);
-                    previousPurchase = Round2(Convert.ToDecimal(sumCmd.ExecuteScalar()));
+                    previousPurchase = Round2(Convert.ToDecimal(sumCmd.ExecuteScalar()) + returnAdjust);
                 }
 
+                decimal returnNow = RewardReturnAmount();
                 decimal eligible = ReturnCalculations.EligibleRewardPurchase(
                     previousPurchase,
-                    exchangeBefore);
+                    exchangeBefore,
+                    returnNow);
 
                 if (!TryGetRewardRule(conn, eligible, out decimal percent))
                     return false;
@@ -1188,6 +1219,7 @@ namespace BubbyPlanetShowroom
                 {
                     Phone = phone,
                     PreviousPurchase = previousPurchase,
+                    ReturnAmount = returnNow,
                     ExchangeBeforeReward = exchangeBefore,
                     EligiblePurchase = eligible,
                     Percent = percent,
@@ -1217,20 +1249,40 @@ namespace BubbyPlanetShowroom
 
         private static bool TryGetRewardRule(MySqlConnection conn, decimal amount, out decimal discountPercent)
         {
+            return TryGetRewardRule(conn, null, amount, out discountPercent, out _);
+        }
+
+        private static bool TryGetRewardRule(
+            MySqlConnection conn,
+            MySqlTransaction? transaction,
+            decimal amount,
+            out decimal discountPercent,
+            out decimal minPurchase)
+        {
             discountPercent = 0;
-            using var cmd = new MySqlCommand(@"
-                SELECT discount_percent
+            minPurchase = 0;
+            using var cmd = transaction == null
+                ? new MySqlCommand(@"
+                SELECT discount_percent, min_purchase
                 FROM inv_reward_discount_rules
                 WHERE min_purchase <= @amt
                   AND is_active = 1
                 ORDER BY min_purchase DESC
-                LIMIT 1", conn);
+                LIMIT 1", conn)
+                : new MySqlCommand(@"
+                SELECT discount_percent, min_purchase
+                FROM inv_reward_discount_rules
+                WHERE min_purchase <= @amt
+                  AND is_active = 1
+                ORDER BY min_purchase DESC
+                LIMIT 1", conn, transaction);
             cmd.Parameters.AddWithValue("@amt", amount);
             using var reader = cmd.ExecuteReader();
             if (!reader.Read())
                 return false;
 
             discountPercent = Convert.ToDecimal(reader["discount_percent"]);
+            minPurchase = Convert.ToDecimal(reader["min_purchase"]);
             return discountPercent > 0;
         }
 
@@ -1239,6 +1291,7 @@ namespace BubbyPlanetShowroom
             DialogResult dr = MessageBox.Show(
                 "🎉 Reward Available!\n\n" +
                 "Previous Purchase : ₹" + offer.PreviousPurchase.ToString("N2") + "\n" +
+                "Return            : ₹" + offer.ReturnAmount.ToString("N2") + "\n" +
                 "Current Bill      : ₹" + offer.ExchangeBeforeReward.ToString("N2") + "\n" +
                 "-----------------------------\n" +
                 "Eligible Amount   : ₹" + offer.EligiblePurchase.ToString("N2") + "\n\n" +
@@ -1353,13 +1406,31 @@ namespace BubbyPlanetShowroom
             return Round2(total);
         }
 
-        private void SaveExchangeRewardCutoff(MySqlConnection con, MySqlTransaction transaction, int orderId)
+        private void SaveExchangeRewardCutoff(
+            MySqlConnection con,
+            MySqlTransaction transaction,
+            int orderId,
+            decimal levelRemaining)
         {
             TryRewardPhone(out string phone);
             if (currentCustomerId <= 0 && phone.Length == 0)
                 return;
 
             int cutoff = rewardCutoffOrderId < orderId ? orderId : rewardCutoffOrderId;
+            string latestWhere = phone.Length > 0 ? "c.phone=@phone" : "c.id=@customerId";
+            using (var maxCmd = new MySqlCommand(@"
+                SELECT IFNULL(MAX(o.id), 0)
+                FROM inv_orders o
+                INNER JOIN inv_customers c ON c.id = o.customer_id
+                WHERE " + latestWhere, con, transaction))
+            {
+                maxCmd.Parameters.AddWithValue("@phone", phone);
+                maxCmd.Parameters.AddWithValue("@customerId", currentCustomerId);
+                int latest = Convert.ToInt32(maxCmd.ExecuteScalar());
+                if (latest > cutoff)
+                    cutoff = latest;
+            }
+
             string where = currentCustomerId > 0 && phone.Length > 0
                 ? "id=@customerId OR phone=@phone"
                 : currentCustomerId > 0
@@ -1367,10 +1438,125 @@ namespace BubbyPlanetShowroom
                     : "phone=@phone";
 
             using var cmd = new MySqlCommand(
-                "UPDATE inv_customers SET reward_last_order_id=@last WHERE " + where,
+                "UPDATE inv_customers SET reward_last_order_id=@last, reward_return_adjust=@level WHERE " + where,
                 con,
                 transaction);
             cmd.Parameters.AddWithValue("@last", cutoff);
+            cmd.Parameters.AddWithValue("@level", levelRemaining);
+            cmd.Parameters.AddWithValue("@customerId", currentCustomerId);
+            cmd.Parameters.AddWithValue("@phone", phone);
+            cmd.ExecuteNonQuery();
+        }
+
+        /// <summary>
+        /// Eligible total at save time, before this bill's new grand total is treated
+        /// as already counted. Same pieces as the reward popup: open purchases,
+        /// minus this return, plus the new items before the reward percent.
+        /// </summary>
+        private decimal EligibleRewardAtSave(
+            MySqlConnection con,
+            MySqlTransaction transaction,
+            int orderId,
+            decimal grandBefore,
+            decimal grandAfter)
+        {
+            TryRewardPhone(out string phone);
+            int rewardLastOrderId = 0;
+            decimal returnAdjust = 0;
+            string lookup = phone.Length > 0 ? "phone=@phone" : "id=@customerId";
+            using (var customerCmd = new MySqlCommand(
+                "SELECT IFNULL(reward_last_order_id,0), IFNULL(reward_return_adjust,0) FROM inv_customers WHERE "
+                + lookup + " LIMIT 1",
+                con,
+                transaction))
+            {
+                customerCmd.Parameters.AddWithValue("@phone", phone);
+                customerCmd.Parameters.AddWithValue("@customerId", currentCustomerId);
+                using var reader = customerCmd.ExecuteReader();
+                if (reader.Read())
+                {
+                    rewardLastOrderId = Convert.ToInt32(reader.GetValue(0));
+                    returnAdjust = Convert.ToDecimal(reader.GetValue(1));
+                }
+            }
+
+            decimal bills = 0;
+            string billWhere = phone.Length > 0 ? "c.phone=@phone" : "c.id=@customerId";
+            using (var sumCmd = new MySqlCommand(@"
+                SELECT IFNULL(SUM(o.grand_total), 0)
+                FROM inv_orders o
+                INNER JOIN inv_customers c ON c.id = o.customer_id
+                WHERE " + billWhere + " AND o.id > @last",
+                con,
+                transaction))
+            {
+                sumCmd.Parameters.AddWithValue("@phone", phone);
+                sumCmd.Parameters.AddWithValue("@customerId", currentCustomerId);
+                sumCmd.Parameters.AddWithValue("@last", rewardLastOrderId);
+                bills = Convert.ToDecimal(sumCmd.ExecuteScalar());
+            }
+
+            // This order's grand total is already the saved one. Put the old total
+            // back so the return and the new items are applied once, below.
+            if (orderId > rewardLastOrderId)
+                bills = bills - grandAfter + grandBefore;
+
+            return ReturnCalculations.EligibleRewardPurchase(
+                Round2(bills + returnAdjust),
+                ExchangeValueBeforeReward(),
+                RewardReturnAmount());
+        }
+
+        /// <summary>
+        /// A bill after the last reward already drops out of the next total when
+        /// its grand total is saved lower. A bill at or before that reward does
+        /// not, so the change in its grand total is kept on the customer:
+        /// the return comes off, and new items added after that return go on.
+        /// Redeeming a reward stores whatever is still above that slab instead.
+        /// </summary>
+        private void ApplyOutOfWindowReturnToReward(
+            MySqlConnection con,
+            MySqlTransaction transaction,
+            int orderId,
+            decimal grandBefore,
+            decimal grandAfter)
+        {
+            TryRewardPhone(out string phone);
+            if (currentCustomerId <= 0 && phone.Length == 0)
+                return;
+
+            string lookup = phone.Length > 0 ? "phone=@phone" : "id=@customerId";
+            int rewardLastOrderId = 0;
+            using (var read = new MySqlCommand(
+                "SELECT IFNULL(reward_last_order_id,0) FROM inv_customers WHERE " + lookup + " LIMIT 1",
+                con,
+                transaction))
+            {
+                read.Parameters.AddWithValue("@phone", phone);
+                read.Parameters.AddWithValue("@customerId", currentCustomerId);
+                object? last = read.ExecuteScalar();
+                if (last != null && last != DBNull.Value)
+                    rewardLastOrderId = Convert.ToInt32(last);
+            }
+
+            if (orderId > rewardLastOrderId)
+                return;
+
+            decimal delta = Round2(grandAfter - grandBefore);
+            if (delta == 0)
+                return;
+
+            string where = currentCustomerId > 0 && phone.Length > 0
+                ? "id=@customerId OR phone=@phone"
+                : currentCustomerId > 0
+                    ? "id=@customerId"
+                    : "phone=@phone";
+
+            using var cmd = new MySqlCommand(
+                "UPDATE inv_customers SET reward_return_adjust=ROUND(IFNULL(reward_return_adjust,0)+@delta,2) WHERE " + where,
+                con,
+                transaction);
+            cmd.Parameters.AddWithValue("@delta", delta);
             cmd.Parameters.AddWithValue("@customerId", currentCustomerId);
             cmd.Parameters.AddWithValue("@phone", phone);
             cmd.ExecuteNonQuery();
@@ -2400,8 +2586,11 @@ namespace BubbyPlanetShowroom
                         int orderId = parsedOrderId;
                         decimal remainingCoupon = remainingCouponDiscount;
                         decimal remainingItemsNet = 0;
+                        decimal grandBefore = 0;
+                        bool orderHeaderLoaded = false;
                         using (MySqlCommand couponCmd = new MySqlCommand(@"
-                            SELECT IFNULL(coupon_code,''), IFNULL(coupon_discount,0), IFNULL(coupon_allocated,0)
+                            SELECT IFNULL(coupon_code,''), IFNULL(coupon_discount,0), IFNULL(coupon_allocated,0),
+                                   IFNULL(grand_total,0)
                             FROM inv_orders
                             WHERE id=@id
                             FOR UPDATE", con, transaction))
@@ -2413,6 +2602,8 @@ namespace BubbyPlanetShowroom
                                 currentCouponCode = CouponCalculations.NormalizeCode(couponReader.GetValue(0)?.ToString());
                                 remainingCoupon = CouponCalculations.ToAmount(couponReader.GetValue(1));
                                 couponAllocatedToLines = CouponCalculations.ToBool(couponReader.GetValue(2));
+                                grandBefore = CouponCalculations.ToAmount(couponReader.GetValue(3));
+                                orderHeaderLoaded = true;
                             }
                         }
                         using (MySqlCommand itemsCmd = new MySqlCommand(@"
@@ -2750,7 +2941,25 @@ namespace BubbyPlanetShowroom
                         cmd3.ExecuteNonQuery();
 
                         if (isExchange && rewardApplied && HasNormalExchangeItem() && rewardCutoffOrderId > 0)
-                            SaveExchangeRewardCutoff(con, transaction, orderId);
+                        {
+                            decimal eligibleNow = EligibleRewardAtSave(
+                                con, transaction, orderId, grandBefore, headerGrand);
+                            bool spent = TryGetRewardRule(con, transaction, eligibleNow, out _, out decimal slabMinimum)
+                                && eligibleNow >= slabMinimum;
+                            if (spent)
+                            {
+                                decimal beforeReward = ExchangeValueBeforeReward();
+                                decimal paid = GetCurrentExchangeValue();
+                                decimal rewardRupees = Round2(beforeReward - paid);
+                                decimal levelRemaining = ReturnCalculations.RewardLevelAfterRedeem(
+                                    eligibleNow, slabMinimum, rewardRupees);
+                                SaveExchangeRewardCutoff(con, transaction, orderId, levelRemaining);
+                            }
+                            else if (orderHeaderLoaded)
+                                ApplyOutOfWindowReturnToReward(con, transaction, orderId, grandBefore, headerGrand);
+                        }
+                        else if (orderHeaderLoaded)
+                            ApplyOutOfWindowReturnToReward(con, transaction, orderId, grandBefore, headerGrand);
 
                         if (settlementAmount > 0 &&
                             (settlementType == "collect" || settlementType == "refund"))
@@ -3484,6 +3693,8 @@ namespace BubbyPlanetShowroom
             g.DrawString("12. Reward applies only with a 10-digit mobile.", policyFont, Brushes.Black, 5, y);
             y += 10;
             g.DrawString("    It uses purchases after the last reward plus this bill.", policyFont, Brushes.Black, 5, y);
+            y += 10;
+            g.DrawString("    A return is subtracted from that total.", policyFont, Brushes.Black, 5, y);
             y += 10;
             g.DrawString("    Reward and a coupon are not applied on a sale item.", policyFont, Brushes.Black, 5, y);
             y += 10;

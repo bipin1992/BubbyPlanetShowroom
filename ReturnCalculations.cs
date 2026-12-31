@@ -314,14 +314,59 @@ namespace BubbyPlanetShowroom
         }
 
         /// <summary>
-        /// Same reward total as the receipt screen: bills after the last reward,
-        /// plus this bill before the reward percent is added. Coupon is not part of it.
+        /// Bills after the last reward, plus this bill before the reward percent,
+        /// minus the value being returned. Coupon is not part of it.
+        /// A negative previous purchase is a return already bigger than the open total,
+        /// so the next bill has to fill that hole before a new reward can open.
         /// </summary>
-        public static decimal EligibleRewardPurchase(decimal previousPurchase, decimal currentBillBeforeReward)
+        public static decimal EligibleRewardPurchase(
+            decimal previousPurchase,
+            decimal currentBillBeforeReward,
+            decimal returnAmount = 0)
         {
-            if (previousPurchase < 0) previousPurchase = 0;
             if (currentBillBeforeReward < 0) currentBillBeforeReward = 0;
-            return Round2(previousPurchase + currentBillBeforeReward);
+            if (returnAmount < 0) returnAmount = 0;
+            decimal total = Round2(previousPurchase + currentBillBeforeReward - returnAmount);
+            return total < 0 ? 0 : total;
+        }
+
+        /// <summary>
+        /// After a reward is redeemed, the slab that was used comes off the eligible
+        /// total. The reward discount itself is not left behind for the next level,
+        /// because that money was not paid.
+        /// </summary>
+        public static decimal RewardLevelAfterRedeem(
+            decimal eligible,
+            decimal slabMinimum,
+            decimal rewardDiscountRupees = 0)
+        {
+            if (eligible < 0) eligible = 0;
+            if (slabMinimum < 0) slabMinimum = 0;
+            if (rewardDiscountRupees < 0) rewardDiscountRupees = 0;
+            decimal left = Round2(eligible - slabMinimum - rewardDiscountRupees);
+            return left < 0 ? 0 : left;
+        }
+
+        /// <summary>
+        /// Reward balance saved for the next bill.
+        /// A return is removed once. New items are added once.
+        /// Redeeming spends one slab and does not keep the discount rupees.
+        /// The balance may stay negative so a large return is not forgotten.
+        /// </summary>
+        public static decimal StoredRewardBalance(
+            decimal openAmount,
+            decimal returned,
+            decimal newItems,
+            bool redeem,
+            decimal slabMinimum,
+            decimal rewardDiscountRupees = 0)
+        {
+            if (returned < 0) returned = 0;
+            if (newItems < 0) newItems = 0;
+            decimal raw = Round2(openAmount - returned + newItems);
+            if (!redeem || raw < slabMinimum)
+                return raw;
+            return RewardLevelAfterRedeem(raw, slabMinimum, rewardDiscountRupees);
         }
     }
 

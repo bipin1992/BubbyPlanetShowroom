@@ -88,7 +88,7 @@ namespace BubbyPlanetShowroom
 
             Label subtitle = new Label
             {
-                Text = "Counter pe total cash = aaj ka opening + cash sale. Online extra bills mein already kata hai — Cash-OUT mein dubara mat daalo. Owner aur drawer bharo — Difference 0 hona chahiye.",
+                Text = "Counter pe total cash = aaj ka opening + cash sale. Online extra bills mein already kata hai — Cash-OUT mein dubara mat daalo. Owner aur drawer bharo — counter pe cash barabar hona chahiye.",
                 AutoSize = true,
                 Font = new Font("Segoe UI", 9),
                 ForeColor = textMuted,
@@ -168,7 +168,7 @@ namespace BubbyPlanetShowroom
 
             Label recentTitle = new Label
             {
-                Text = "Recent Closing Records",
+                Text = "Recent Closing Records  —  row par click karke us din ka data dekho",
                 Dock = DockStyle.Top,
                 Height = 30,
                 Font = new Font("Segoe UI Semibold", 11, FontStyle.Bold),
@@ -292,7 +292,7 @@ namespace BubbyPlanetShowroom
             AddField(settlement, "Counter pe total cash", txtCounterCash, 0, 0);
             AddField(settlement, "Owner ko kitna diya", txtOwnerCash, 1, 0);
             AddField(settlement, "Drawer me kitna bacha", txtClosingBalance, 2, 0);
-            AddField(settlement, "Difference", txtDifference, 3, 0);
+            AddField(settlement, "Counter pe cash", txtDifference, 3, 0);
 
             Button btnSave = CreateButton("Save Closing", green, 0, 0, 124);
             btnSave.Click += BtnSave_Click;
@@ -562,6 +562,8 @@ namespace BubbyPlanetShowroom
             grid.DefaultCellStyle.SelectionForeColor = textMain;
             grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(248, 250, 252);
             grid.CellFormatting += Grid_CellFormatting;
+            grid.CellClick += Grid_CellClick;
+            grid.Cursor = Cursors.Hand;
             grid.DataBindingComplete += (s, e) => ApplyRecentGridColumns();
         }
 
@@ -575,9 +577,17 @@ namespace BubbyPlanetShowroom
             SetRecentColumn("Cash Out", 9, 80, true);
             SetRecentColumn("Drawer", 11, 90, true);
             SetRecentColumn("Owner", 11, 90, true);
-            SetRecentColumn("Difference", 11, 90, true);
+            SetRecentColumn("Difference", 16, 150, false);
+            if (grid.Columns.Contains("Difference"))
+            {
+                grid.Columns["Difference"].HeaderText = "Counter pe cash";
+                grid.Columns["Difference"].DefaultCellStyle.Format = "";
+                grid.Columns["Difference"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
+            }
             SetRecentColumn("User", 10, 80, false);
             SetRecentColumn("Saved At", 15, 130, false);
+            if (grid.Columns.Contains("Id"))
+                grid.Columns["Id"].Visible = false;
         }
 
         private void SetRecentColumn(string name, float fillWeight, int minWidth, bool money)
@@ -614,7 +624,11 @@ namespace BubbyPlanetShowroom
             if (name == "Difference" && e.Value != null && e.Value != DBNull.Value)
             {
                 decimal amount = Convert.ToDecimal(e.Value);
-                if (amount != 0)
+                e.Value = ClosingCashCalculations.CounterCashGapText(amount);
+                e.FormattingApplied = true;
+                if (amount > 0)
+                    e.CellStyle.ForeColor = Color.FromArgb(180, 83, 9);
+                else if (amount < 0)
                     e.CellStyle.ForeColor = red;
                 else
                     e.CellStyle.ForeColor = green;
@@ -1004,9 +1018,13 @@ VALUES
                 SetAmount(txtCashOutTotal, cashOut);
                 SetAmount(txtCounterCash, counterCash);
                 SetAmount(txtExpectedOwnerCash, expectedOwnerCash);
-                SetAmount(txtDifference, shownDifference);
+                txtDifference.Text = ClosingCashCalculations.CounterCashGapText(shownDifference);
 
-                txtDifference.ForeColor = shownDifference == 0 ? green : red;
+                txtDifference.ForeColor = shownDifference == 0
+                    ? green
+                    : shownDifference > 0
+                        ? Color.FromArgb(180, 83, 9)
+                        : red;
                 txtDifference.BackColor = shownDifference == 0
                     ? Color.FromArgb(220, 252, 231)
                     : Color.FromArgb(254, 226, 226);
@@ -1104,6 +1122,7 @@ VALUES
 
                 string query = @"
 SELECT
+    id AS Id,
     DATE_FORMAT(closing_date, '%d-%m-%Y') AS Date,
     CASE WHEN IFNULL(is_shop_closed, 0) = 1 THEN 'Shop Closed' ELSE 'Open' END AS Status,
     opening_balance AS Opening,
@@ -1130,6 +1149,312 @@ LIMIT 100;";
                 grid.DataSource = null;
                 lblStatus.Text = "Unable to load closing records: " + ex.Message;
             }
+        }
+
+        private void Grid_CellClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex < 0 || !grid.Columns.Contains("Id"))
+                return;
+
+            DataGridViewRow row = grid.Rows[e.RowIndex];
+            if (row.IsNewRow)
+                return;
+            if (!int.TryParse(Convert.ToString(row.Cells["Id"].Value), out int closingId) || closingId <= 0)
+                return;
+
+            ShowClosingDay(closingId);
+        }
+
+        private void ShowClosingDay(int closingId)
+        {
+            try
+            {
+                using MySqlConnection conn = DB.GetConnection();
+                conn.Open();
+                DB.EnsureClosingBalanceSchema(conn);
+
+                DateTime day = DateTime.Today;
+                bool shopClosed = false;
+                decimal opening = 0, cashSales = 0, cashIn = 0, cashOut = 0, drawer = 0, owner = 0, difference = 0;
+                string cashInReason = "";
+                string cashOutReason = "";
+                string savedBy = "";
+                DateTime savedAt = DateTime.Now;
+
+                using (MySqlCommand cmd = new MySqlCommand(@"
+SELECT
+    closing_date,
+    IFNULL(is_shop_closed, 0) AS is_shop_closed,
+    opening_balance,
+    cash_sales,
+    other_cash_in,
+    IFNULL(cash_in_reason, '') AS cash_in_reason,
+    other_cash_out,
+    IFNULL(cash_out_reason, '') AS cash_out_reason,
+    counter_left_for_tomorrow,
+    cash_given_to_owner,
+    difference_amount,
+    created_by_user,
+    created_at
+FROM daily_cash_closing
+WHERE id = @id
+LIMIT 1", conn))
+                {
+                    cmd.Parameters.AddWithValue("@id", closingId);
+                    using MySqlDataReader reader = cmd.ExecuteReader();
+                    if (!reader.Read())
+                    {
+                        MessageBox.Show("Yeh closing record nahi mila.");
+                        return;
+                    }
+
+                    day = Convert.ToDateTime(reader["closing_date"]).Date;
+                    shopClosed = Convert.ToInt32(reader["is_shop_closed"]) == 1;
+                    opening = Convert.ToDecimal(reader["opening_balance"]);
+                    cashSales = Convert.ToDecimal(reader["cash_sales"]);
+                    cashIn = Convert.ToDecimal(reader["other_cash_in"]);
+                    cashInReason = reader["cash_in_reason"]?.ToString() ?? "";
+                    cashOut = Convert.ToDecimal(reader["other_cash_out"]);
+                    cashOutReason = reader["cash_out_reason"]?.ToString() ?? "";
+                    drawer = Convert.ToDecimal(reader["counter_left_for_tomorrow"]);
+                    owner = Convert.ToDecimal(reader["cash_given_to_owner"]);
+                    difference = Convert.ToDecimal(reader["difference_amount"]);
+                    savedBy = reader["created_by_user"]?.ToString() ?? "";
+                    savedAt = Convert.ToDateTime(reader["created_at"]);
+                }
+
+                DataTable cashInRows = CreateEntryTable();
+                DataTable cashOutRows = CreateEntryTable();
+                if (LoadMovementEntries(conn, closingId, "IN", cashInRows) == 0 && cashIn > 0)
+                    cashInRows.Rows.Add(cashIn, cashInReason);
+                if (LoadMovementEntries(conn, closingId, "OUT", cashOutRows) == 0 && cashOut > 0)
+                    cashOutRows.Rows.Add(cashOut, cashOutReason);
+
+                List<ClosingCashBillLine> bills = ClosingCashStore.GetCashBillLines(conn, day);
+                ShowClosingDayWindow(
+                    day, shopClosed, savedBy, savedAt,
+                    opening, cashSales, cashIn, cashOut, drawer, owner, difference,
+                    cashInRows, cashOutRows, bills);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Is din ka data nahi khul saka.\n" + ex.Message);
+            }
+        }
+
+        private void ShowClosingDayWindow(
+            DateTime day,
+            bool shopClosed,
+            string savedBy,
+            DateTime savedAt,
+            decimal opening,
+            decimal cashSales,
+            decimal cashIn,
+            decimal cashOut,
+            decimal drawer,
+            decimal owner,
+            decimal difference,
+            DataTable cashInRows,
+            DataTable cashOutRows,
+            List<ClosingCashBillLine> bills)
+        {
+            string dayText = day.ToString("dd-MM-yyyy", CultureInfo.InvariantCulture);
+            using Form view = new Form
+            {
+                Text = "Closing  " + dayText,
+                StartPosition = FormStartPosition.CenterParent,
+                Size = new Size(980, 640),
+                MinimumSize = new Size(820, 520),
+                BackColor = pageBack,
+                Font = new Font("Segoe UI", 9f)
+            };
+
+            Label heading = new Label
+            {
+                Dock = DockStyle.Top,
+                Height = 58,
+                Padding = new Padding(16, 10, 16, 0),
+                Text = dayText + "   ·   " + (shopClosed ? "Shop Closed" : "Open") +
+                       "\nSaved by " + savedBy + "   ·   " + savedAt.ToString("dd-MM-yyyy hh:mm tt", CultureInfo.InvariantCulture),
+                Font = new Font("Segoe UI Semibold", 12f, FontStyle.Bold),
+                ForeColor = textMain
+            };
+
+            TableLayoutPanel totals = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                Height = 72,
+                ColumnCount = 7,
+                Padding = new Padding(12, 0, 12, 8),
+                BackColor = pageBack
+            };
+            for (int i = 0; i < 7; i++)
+                totals.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 14.28f));
+            totals.Controls.Add(DayTotal("Opening", opening, textMain), 0, 0);
+            totals.Controls.Add(DayTotal("Cash Sale", cashSales, textMain), 1, 0);
+            totals.Controls.Add(DayTotal("Cash In", cashIn, green), 2, 0);
+            totals.Controls.Add(DayTotal("Cash Out", cashOut, red), 3, 0);
+            totals.Controls.Add(DayTotal("Drawer", drawer, textMain), 4, 0);
+            totals.Controls.Add(DayTotal("Owner", owner, textMain), 5, 0);
+            totals.Controls.Add(DayTotal(
+                "Counter pe",
+                difference,
+                difference == 0 ? green : difference > 0 ? Color.FromArgb(180, 83, 9) : red,
+                asCounterGap: true), 6, 0);
+
+            decimal billTotal = 0;
+            foreach (ClosingCashBillLine line in bills)
+                billTotal += line.Amount;
+
+            TableLayoutPanel lists = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 3,
+                Padding = new Padding(12, 0, 12, 8),
+                BackColor = pageBack
+            };
+            lists.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28));
+            lists.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 44));
+            lists.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28));
+            lists.Controls.Add(DayList("Cash IN", cashInRows, null), 0, 0);
+            lists.Controls.Add(DayList(
+                bills.Count == 0
+                    ? "Cash bills — koi bill nahi"
+                    : "Cash bills: " + bills.Count.ToString(CultureInfo.InvariantCulture) +
+                      "  =  Rs." + billTotal.ToString("0.00", CultureInfo.InvariantCulture),
+                null,
+                bills), 1, 0);
+            lists.Controls.Add(DayList("Cash OUT", cashOutRows, null), 2, 0);
+
+            Button close = CreateButton("Close", navy, 0, 0, 110);
+            close.Dock = DockStyle.Right;
+            close.Click += (s, e) => view.Close();
+            Panel footer = new Panel
+            {
+                Dock = DockStyle.Bottom,
+                Height = 52,
+                Padding = new Padding(12, 8, 12, 8),
+                BackColor = pageBack
+            };
+            footer.Controls.Add(close);
+
+            view.Controls.Add(lists);
+            view.Controls.Add(totals);
+            view.Controls.Add(footer);
+            view.Controls.Add(heading);
+            view.ShowDialog(FindForm());
+        }
+
+        private Control DayTotal(string caption, decimal amount, Color amountColor, bool asCounterGap = false)
+        {
+            Panel box = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(4, 0, 4, 0),
+                BackColor = Color.White,
+                Padding = new Padding(8, 6, 8, 4)
+            };
+            Label name = new Label
+            {
+                Text = caption,
+                Dock = DockStyle.Top,
+                Height = 18,
+                ForeColor = textMuted,
+                Font = new Font("Segoe UI", 8f)
+            };
+            Label value = new Label
+            {
+                Text = asCounterGap
+                    ? ClosingCashCalculations.CounterCashGapText(amount)
+                    : "Rs." + amount.ToString("0.00", CultureInfo.InvariantCulture),
+                Dock = DockStyle.Fill,
+                ForeColor = amountColor,
+                Font = new Font("Segoe UI Semibold", 11f, FontStyle.Bold)
+            };
+            box.Controls.Add(value);
+            box.Controls.Add(name);
+            return box;
+        }
+
+        private Control DayList(string title, DataTable entries, List<ClosingCashBillLine> bills)
+        {
+            Panel section = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(4),
+                BackColor = Color.White,
+                Padding = new Padding(8)
+            };
+            Label caption = new Label
+            {
+                Text = title,
+                Dock = DockStyle.Top,
+                Height = 28,
+                ForeColor = textMain,
+                Font = new Font("Segoe UI Semibold", 9.5f, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            DataGridView list = new DataGridView
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                RowHeadersVisible = false,
+                BackgroundColor = Color.White,
+                BorderStyle = BorderStyle.None,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                MultiSelect = false,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                RowTemplate = { Height = 28 },
+                ColumnHeadersHeight = 30,
+                EnableHeadersVisualStyles = false
+            };
+            list.ColumnHeadersDefaultCellStyle.BackColor = navy;
+            list.ColumnHeadersDefaultCellStyle.ForeColor = Color.White;
+            list.ColumnHeadersDefaultCellStyle.Font = new Font("Segoe UI Semibold", 9f, FontStyle.Bold);
+            list.DefaultCellStyle.Font = new Font("Segoe UI", 9f);
+            list.DefaultCellStyle.ForeColor = textMain;
+            list.DefaultCellStyle.SelectionBackColor = Color.FromArgb(219, 234, 254);
+            list.DefaultCellStyle.SelectionForeColor = textMain;
+
+            if (bills != null)
+            {
+                list.Columns.Add("Bill", "Bill");
+                list.Columns.Add("Time", "Time");
+                list.Columns.Add("Type", "Type");
+                list.Columns.Add("Amount", "Amount");
+                list.Columns["Amount"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+                foreach (ClosingCashBillLine line in bills)
+                {
+                    list.Rows.Add(
+                        "#" + line.OrderId.ToString(CultureInfo.InvariantCulture),
+                        line.At.ToString("HH:mm", CultureInfo.InvariantCulture),
+                        line.Kind,
+                        line.Amount.ToString("0.00", CultureInfo.InvariantCulture));
+                }
+            }
+            else
+            {
+                list.Columns.Add("Amount", "Amount");
+                list.Columns.Add("Reason", "Reason");
+                list.Columns["Amount"].FillWeight = 30;
+                list.Columns["Reason"].FillWeight = 70;
+                list.Columns["Amount"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+                if (entries != null)
+                {
+                    foreach (DataRow row in entries.Rows)
+                    {
+                        list.Rows.Add(
+                            Convert.ToDecimal(row["Amount"]).ToString("0.00", CultureInfo.InvariantCulture),
+                            row["Reason"]?.ToString() ?? "");
+                    }
+                }
+            }
+
+            section.Controls.Add(list);
+            section.Controls.Add(caption);
+            return section;
         }
 
         private void ClearFields()

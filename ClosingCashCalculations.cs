@@ -224,5 +224,18 @@ namespace BubbyPlanetShowroom
 
             return ActualDifference(counterCash, leftover, ownerCash);
         }
+
+        /// <summary>
+        /// Positive means the counter still has cash that was not put in the drawer or given to the owner.
+        /// Negative means the drawer plus owner is more than the counter had.
+        /// </summary>
+        public static string CounterCashGapText(decimal difference)
+        {
+            if (difference == 0)
+                return "Barabar hai";
+            if (difference > 0)
+                return "Zyada hai  " + difference.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+            return "Kam hai  " + Math.Abs(difference).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+        }
     }
 }

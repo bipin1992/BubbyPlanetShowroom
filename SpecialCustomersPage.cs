@@ -733,11 +733,13 @@ LIMIT 100", null);
                 using (var update = Command(@"
                     UPDATE inv_customers
                     SET reward_last_order_id=@last,
-                        manual_reward_percent=@percent
+                        manual_reward_percent=@percent,
+                        reward_return_adjust=CASE WHEN @clear = 1 THEN 0 ELSE reward_return_adjust END
                     WHERE id=@id OR phone=@phone OR TRIM(phone)=@phone", conn, tx))
                 {
                     update.Parameters.AddWithValue("@last", newLast);
                     update.Parameters.AddWithValue("@percent", givenPercent);
+                    update.Parameters.AddWithValue("@clear", moveCutoff ? 1 : 0);
                     update.Parameters.AddWithValue("@id", selectedCustomerId);
                     update.Parameters.AddWithValue("@phone", selectedPhone);
                     if (update.ExecuteNonQuery() == 0)
@@ -966,6 +968,17 @@ LIMIT 100", null);
                 object result = cmd.ExecuteScalar();
                 if (result != null && result != DBNull.Value)
                     pending = Convert.ToDecimal(result);
+            }
+
+            using (var cmd = Command(@"
+                SELECT IFNULL(MIN(reward_return_adjust),0)
+                FROM inv_customers
+                WHERE phone=@phone OR TRIM(phone)=@phone", conn, tx))
+            {
+                cmd.Parameters.AddWithValue("@phone", phone);
+                object result = cmd.ExecuteScalar();
+                if (result != null && result != DBNull.Value)
+                    pending += Convert.ToDecimal(result);
             }
 
             return new RewardSnapshot(last, latest, pending);

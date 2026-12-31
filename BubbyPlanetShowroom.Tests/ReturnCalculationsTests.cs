@@ -904,10 +904,110 @@ namespace BubbyPlanetShowroom.Tests
         }
 
         [Fact]
-        public void EligibleRewardPurchase_IgnoresNegativeParts()
+        public void EligibleRewardPurchase_SubtractsTheReturn()
         {
-            decimal eligible = ReturnCalculations.EligibleRewardPurchase(-100m, 1500m);
-            Assert.Equal(1500.00m, eligible);
+            // ₹9,700 still open, ₹600 of new items, ₹2,000 walking back.
+            decimal eligible = ReturnCalculations.EligibleRewardPurchase(9700m, 600m, 2000m);
+            Assert.Equal(8300.00m, eligible);
+        }
+
+        [Fact]
+        public void EligibleRewardPurchase_ReturnCanWipeTheOpenTotal()
+        {
+            decimal eligible = ReturnCalculations.EligibleRewardPurchase(500m, 0m, 8000m);
+            Assert.Equal(0.00m, eligible);
+        }
+
+        [Fact]
+        public void EligibleRewardPurchase_EarlierReturnStaysAgainstTheNextBill()
+        {
+            // A previous return was bigger than the bills still open for reward.
+            decimal eligible = ReturnCalculations.EligibleRewardPurchase(-7500m, 10000m);
+            Assert.Equal(2500.00m, eligible);
+            Assert.Equal(0.00m, ReturnCalculations.EligibleRewardPurchase(-8000m, 1500m));
+        }
+
+        [Fact]
+        public void RewardLevelAfterRedeem_KeepsWhatIsAboveTheSlab()
+        {
+            // ₹9,700 open, ₹2,000 returned, ₹4,000 added, slab ₹10,000.
+            decimal eligible = ReturnCalculations.EligibleRewardPurchase(9700m, 4000m, 2000m);
+            Assert.Equal(11700.00m, eligible);
+            Assert.Equal(1700.00m, ReturnCalculations.RewardLevelAfterRedeem(eligible, 10000m));
+            Assert.Equal(0.00m, ReturnCalculations.RewardLevelAfterRedeem(10000m, 10000m));
+            Assert.Equal(0.00m, ReturnCalculations.RewardLevelAfterRedeem(8000m, 10000m));
+        }
+
+        [Fact]
+        public void RewardLevelAfterRedeem_DropsTheUnpaidRewardDiscount()
+        {
+            // 5% of ₹4,000 is ₹200. That discount must not sit in the next level.
+            Assert.Equal(1500.00m, ReturnCalculations.RewardLevelAfterRedeem(11700m, 10000m, 200m));
+            Assert.Equal(0.00m, ReturnCalculations.RewardLevelAfterRedeem(10100m, 10000m, 200m));
+        }
+
+        [Fact]
+        public void StoredRewardBalance_ReturnIsRemovedOnceAndNotAgainOnTheNextBill()
+        {
+            decimal after = ReturnCalculations.StoredRewardBalance(9700m, 2000m, 4000m, false, 0m);
+            Assert.Equal(11700.00m, after);
+            Assert.Equal(12700.00m, ReturnCalculations.EligibleRewardPurchase(after, 1000m, 0m));
+        }
+
+        [Fact]
+        public void StoredRewardBalance_OldReturnLowersTheNextLevel()
+        {
+            // ₹9,700 open, ₹8,000 of an earlier item comes back. ₹1,700 is left.
+            decimal after = ReturnCalculations.StoredRewardBalance(9700m, 8000m, 0m, false, 0m);
+            Assert.Equal(1700.00m, after);
+
+            // A return bigger than the open level stays as a hole. The next
+            // ₹7,500 does not open a reward.
+            decimal hole = ReturnCalculations.StoredRewardBalance(500m, 8000m, 0m, false, 0m);
+            Assert.Equal(-7500.00m, hole);
+            Assert.Equal(0.00m, ReturnCalculations.EligibleRewardPurchase(hole, 7500m, 0m));
+            Assert.Equal(500.00m, ReturnCalculations.EligibleRewardPurchase(hole, 8000m, 0m));
+        }
+
+        [Fact]
+        public void StoredRewardBalance_EqualExchangeDoesNotGrowTheLevel()
+        {
+            Assert.Equal(9700.00m, ReturnCalculations.StoredRewardBalance(9700m, 2000m, 2000m, false, 0m));
+        }
+
+        [Fact]
+        public void StoredRewardBalance_NewItemIsCountedOnce()
+        {
+            decimal once = ReturnCalculations.StoredRewardBalance(0m, 0m, 3000m, false, 0m);
+            Assert.Equal(3000.00m, once);
+            Assert.Equal(3000.00m, ReturnCalculations.StoredRewardBalance(once, 0m, 0m, false, 0m));
+        }
+
+        [Fact]
+        public void StoredRewardBalance_RedeemSpendsTheSlabAndDropsTheDiscount()
+        {
+            decimal left = ReturnCalculations.StoredRewardBalance(9700m, 2000m, 4000m, true, 10000m, 200m);
+            Assert.Equal(1500.00m, left);
+            Assert.True(left < 11700m);
+            Assert.Equal(2500.00m, ReturnCalculations.EligibleRewardPurchase(left, 1000m, 0m));
+        }
+
+        [Fact]
+        public void StoredRewardBalance_RedeemDoesNotForgiveAReturnHole()
+        {
+            // ₹500 open, ₹8,000 old return, ₹6,000 new. The ₹10,000 slab is not reached.
+            // The hole stays. A later ₹9,000 bill still cannot open the reward.
+            decimal left = ReturnCalculations.StoredRewardBalance(500m, 8000m, 6000m, true, 10000m, 300m);
+            Assert.Equal(-1500.00m, left);
+            Assert.Equal(7500.00m, ReturnCalculations.EligibleRewardPurchase(left, 9000m, 0m));
+            Assert.Equal(0.00m, ReturnCalculations.EligibleRewardPurchase(left, 1500m, 0m));
+        }
+
+        [Fact]
+        public void EligibleRewardPurchase_IgnoresNegativeBillAndReturn()
+        {
+            decimal eligible = ReturnCalculations.EligibleRewardPurchase(0m, -100m, -50m);
+            Assert.Equal(0.00m, eligible);
         }
 
         [Fact]

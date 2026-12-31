@@ -1280,6 +1280,8 @@ namespace BubbyPlanetShowroom
             if (string.IsNullOrWhiteSpace(mobile))
                 return 0;
 
+            DB.EnsureSpecialCustomerSchema(conn);
+
             MySqlCommand cmd =
                 new MySqlCommand(@"
                     SELECT IFNULL(SUM(o.grand_total), 0)
@@ -1292,7 +1294,21 @@ namespace BubbyPlanetShowroom
             cmd.Parameters.AddWithValue("@phone", mobile.Trim());
             cmd.Parameters.AddWithValue("@lastRewardOrderId", rewardLastOrderId);
 
-            return Round2(Convert.ToDecimal(cmd.ExecuteScalar()));
+            decimal bills = Round2(Convert.ToDecimal(cmd.ExecuteScalar()));
+            decimal adjust = 0;
+            using (MySqlCommand adjustCmd = new MySqlCommand(@"
+                    SELECT IFNULL(reward_return_adjust, 0)
+                    FROM inv_customers
+                    WHERE phone=@phone
+                    LIMIT 1", conn))
+            {
+                adjustCmd.Parameters.AddWithValue("@phone", mobile.Trim());
+                object? stored = adjustCmd.ExecuteScalar();
+                if (stored != null && stored != DBNull.Value)
+                    adjust = Convert.ToDecimal(stored);
+            }
+
+            return Round2(bills + adjust);
         }
 
         private decimal GetCurrentBillBeforeReward()
@@ -1432,7 +1448,9 @@ namespace BubbyPlanetShowroom
                     decimal currentBill =
                         GetCurrentBillBeforeReward();
                     decimal eligiblePurchase =
-                        Round2(previousPurchase + currentBill);
+                        ReturnCalculations.EligibleRewardPurchase(
+                            previousPurchase,
+                            currentBill);
 
                     if (currentBill <= 0 ||
                         !TryGetRewardRule(
@@ -1497,7 +1515,7 @@ namespace BubbyPlanetShowroom
                 GetPreviousRewardPurchase(conn, mobile, rewardLastOrderId);
             decimal currentBill = GetCurrentBillBeforeReward();
             decimal eligiblePurchase =
-                Round2(previousPurchase + currentBill);
+                ReturnCalculations.EligibleRewardPurchase(previousPurchase, currentBill);
 
             if (currentBill <= 0)
                 return false;
@@ -2919,6 +2937,8 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             y += 10;
             g.DrawString("    It uses purchases after the last reward plus this bill.", policyFont, Brushes.Black, 5, y);
             y += 10;
+            g.DrawString("    A return is subtracted from that total.", policyFont, Brushes.Black, 5, y);
+            y += 10;
             g.DrawString("    Reward is not applied on a sale item.", policyFont, Brushes.Black, 5, y);
             y += 11;
             g.DrawString("13. A coupon is not applied on a sale item.", policyFont, Brushes.Black, 5, y);
@@ -3040,6 +3060,8 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
             {
                 conn.Open();
                 EnsureOrderPaymentColumns(conn);
+                if (rewardApplied && HasNormalRewardItem())
+                    DB.EnsureSpecialCustomerSchema(conn);
 
                 if (!RevalidateStockBeforeSave(conn, out string stockError))
                 {
@@ -3061,7 +3083,8 @@ LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                         MySqlCommand rewardCmd =
                             new MySqlCommand(@"
                             UPDATE inv_customers
-                            SET reward_last_order_id=@orderId
+                            SET reward_last_order_id=@orderId,
+                                reward_return_adjust=0
                             WHERE id=@customerId",
                             conn,
                             transaction);

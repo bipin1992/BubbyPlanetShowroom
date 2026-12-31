@@ -84,7 +84,7 @@ namespace BubbyPlanetShowroom
             if (Testing.Enabled)
             {
                 username = "Bipin";
-                password = "1234";
+                password = "qweqwe";
                 role = "Master Admin";
             }
             else

@@ -177,6 +177,14 @@ namespace BubbyPlanetShowroom.Tests
         }
 
         [Fact]
+        public void CounterCashGapText_SaysWhetherTheCounterIsOverOrShort()
+        {
+            Assert.Equal("Zyada hai  24.15", ClosingCashCalculations.CounterCashGapText(24.15m));
+            Assert.Equal("Kam hai  50.00", ClosingCashCalculations.CounterCashGapText(-50m));
+            Assert.Equal("Barabar hai", ClosingCashCalculations.CounterCashGapText(0m));
+        }
+
+        [Fact]
         public void OnlineExtraCashOut_IsNotCountedTwice()
         {
             decimal countable = ClosingCashCalculations.CountableCashOut(

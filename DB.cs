@@ -524,6 +524,7 @@ CREATE TABLE IF NOT EXISTS pricing_profit_slabs
         public static void EnsureSpecialCustomerSchema(MySqlConnection conn)
         {
             EnsureColumnExists(conn, "inv_customers", "reward_last_order_id", "INT NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, "inv_customers", "reward_return_adjust", "DECIMAL(12,2) NOT NULL DEFAULT 0");
             EnsureColumnExists(conn, "inv_orders", "special_return_open", "TINYINT(1) NOT NULL DEFAULT 0");
             EnsureColumnExists(conn, "inv_orders", "special_return_note", "VARCHAR(200) NULL");
             EnsureColumnExists(conn, "inv_orders", "special_return_at", "DATETIME NULL");
