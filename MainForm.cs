@@ -40,7 +40,7 @@ namespace BubbyPlanetShowroom
 
         public MainForm()
         {
-            this.Text = "Bubbyplanet Showroom Management";
+            this.Text = "Bubbyplanet Showroom Management  ·  " + AppVersion.Display;
             this.WindowState = FormWindowState.Maximized;
             AppIcon.Apply(this);
 
@@ -77,7 +77,7 @@ namespace BubbyPlanetShowroom
             Panel actions = new Panel
             {
                 Dock = DockStyle.Right,
-                Width = 320,
+                Width = 420,
                 BackColor = Color.Transparent,
                 Padding = new Padding(0, 12, 0, 12)
             };
@@ -224,6 +224,41 @@ namespace BubbyPlanetShowroom
                 new Rectangle(18, 40, 360, 18),
                 Color.FromArgb(204, 251, 241),
                 TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+
+            DrawHeaderVersion(e.Graphics);
+        }
+
+        private void DrawHeaderVersion(Graphics g)
+        {
+            string version = AppVersion.Display;
+            using Font versionFont = new Font("Segoe UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point);
+            Size textSize = TextRenderer.MeasureText(
+                g, version, versionFont, Size.Empty,
+                TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+
+            int pillW = textSize.Width + 22;
+            int pillH = 28;
+            int leftSafe = 360;
+            int rightSafe = header.Width - 430;
+            if (rightSafe - leftSafe < pillW)
+                return;
+
+            int pillX = leftSafe + (rightSafe - leftSafe - pillW) / 2;
+            int pillY = Math.Max(8, (header.Height - 4 - pillH) / 2);
+            Rectangle pill = new Rectangle(pillX, pillY, pillW, pillH);
+
+            using (SolidBrush fill = new SolidBrush(Color.FromArgb(55, 255, 255, 255)))
+            using (Pen border = new Pen(Color.FromArgb(100, 255, 255, 255)))
+            {
+                g.FillRectangle(fill, pill);
+                g.DrawRectangle(border, pill.X, pill.Y, pill.Width - 1, pill.Height - 1);
+            }
+
+            TextRenderer.DrawText(
+                g, version, versionFont,
+                new Rectangle(pill.X + 11, pill.Y, pill.Width - 11, pill.Height),
+                Color.White,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
         }
 
         private static void StyleHeaderButton(Button btn, string text, Color back, int width)
@@ -256,7 +291,12 @@ namespace BubbyPlanetShowroom
 
             Place(btnLogin, 96);
             Place(btnLogout, 96);
-            Place(userChip, 150);
+            int nameWidth = TextRenderer.MeasureText(lblUser.Text, lblUser.Font).Width + 28;
+            if (nameWidth < 120)
+                nameWidth = 120;
+            if (nameWidth > 240)
+                nameWidth = 240;
+            Place(userChip, nameWidth);
         }
 
         private void AddMenuTitle()
@@ -298,10 +338,12 @@ namespace BubbyPlanetShowroom
             AddMenuButton("Label");
             AddMenuButton("Receipt");
             AddMenuButton("Return");
+            AddMenuButton("Return Bills");
             AddMenuButton("Profile");
             AddMenuButton("Users");
             AddMenuButton("Revenue");
             AddMenuButton("Discount");
+            AddMenuButton("Special");
             AddMenuButton("Selling Price");
             AddMenuButton("Selling");
             AddMenuButton("Closing Balance");
@@ -367,10 +409,12 @@ namespace BubbyPlanetShowroom
                         "Label" => new LabelPrint(),
                         "Receipt" => receiptPage ??= new Receipt(),
                         "Return" => returnPage ??= new Return(),
+                        "Return Bills" => new ReturnBills(CurrentRole),
                         "Profile" => new Profile(),
                         "Users" => new Users(),
                         "Revenue" => new Revenue(),
                         "Discount" => new DiscountManager(CurrentRole),
+                        "Special" => new SpecialCustomersPage(CurrentRole),
                         "Selling Price" => sellingPricePage ??= new SellingPrice(CurrentRole),
                         "Selling" => new Selling(),
                         "Closing Balance" => new ClosingBalance(),
@@ -494,10 +538,12 @@ namespace BubbyPlanetShowroom
             "Label" => Color.FromArgb(196, 181, 253),
             "Receipt" => Color.FromArgb(110, 231, 183),
             "Return" => Color.FromArgb(252, 165, 165),
+            "Return Bills" => Color.FromArgb(251, 146, 60),
             "Profile" => Color.FromArgb(165, 243, 252),
             "Users" => Color.FromArgb(186, 230, 253),
             "Revenue" => Color.FromArgb(190, 242, 100),
             "Discount" => Color.FromArgb(253, 186, 116),
+            "Special" => Color.FromArgb(251, 191, 36),
             "Selling Price" => Color.FromArgb(253, 224, 71),
             "Selling" => Color.FromArgb(147, 197, 253),
             "Closing Balance" => Color.FromArgb(251, 113, 133),
@@ -572,6 +618,15 @@ namespace BubbyPlanetShowroom
                     g.DrawLine(pen, cx - s + 1, cy - s, cx - 2, cy - s + 3);
                     break;
 
+                case "Return Bills": // list with a return mark
+                    g.DrawLine(pen, cx - s, cy - 5, cx + 2, cy - 5);
+                    g.DrawLine(pen, cx - s, cy, cx + 2, cy);
+                    g.DrawLine(pen, cx - s, cy + 5, cx + 2, cy + 5);
+                    g.DrawLine(pen, cx + 4, cy + 4, cx + s, cy + 4);
+                    g.DrawLine(pen, cx + s - 3, cy + 1, cx + s, cy + 4);
+                    g.DrawLine(pen, cx + s - 3, cy + 7, cx + s, cy + 4);
+                    break;
+
                 case "Profile": // person
                     g.DrawEllipse(pen, cx - 3, cy - s, 6, 6);
                     g.DrawArc(pen, cx - s, cy - 1, s * 2, s + 4, 200, 140);
@@ -638,6 +693,18 @@ namespace BubbyPlanetShowroom
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                     break;
 
+                case "Special": // diamond mark
+                    Point[] diamond =
+                    {
+                        new Point(cx, cy - s),
+                        new Point(cx + s, cy),
+                        new Point(cx, cy + s),
+                        new Point(cx - s, cy)
+                    };
+                    g.DrawPolygon(pen, diamond);
+                    g.FillEllipse(brush, cx - 2, cy - 2, 4, 4);
+                    break;
+
                 case "Media": // play triangle
                     Point[] play =
                     {
@@ -690,24 +757,29 @@ namespace BubbyPlanetShowroom
 
         private void BtnLogin_Click(object sender, EventArgs e)
         {
-            LoginForm login = new LoginForm();
+            LoginForm.SignOut();
+            ReleaseSignedInScreens();
 
-            if (login.ShowDialog() == DialogResult.OK)
-            {
-                lblUser.Text = login.SelectedRole;
-                CurrentRole = login.SelectedRole;
+            using LoginForm login = new LoginForm();
+            if (login.ShowDialog(this) != DialogResult.OK)
+                return;
 
-                ApplyRoleAccess(login.SelectedRole);
+            // Testing off: this is the person who just signed in, not the previous login.
+            lblUser.Text = string.IsNullOrWhiteSpace(login.SignedInName)
+                ? LoginForm.LoggedInUser
+                : login.SignedInName;
+            CurrentRole = login.SelectedRole;
 
-                btnLogin.Visible = false;
-                btnLogout.Visible = true;
-                userChip.Visible = true;
-                if (btnLogout.Parent is Panel actions)
-                    LayoutHeaderActions(actions);
+            ApplyRoleAccess(login.SelectedRole);
 
-                // Crash recovery: open Receipt/Return so incomplete Process/Print can resume.
-                OpenPendingRecoveryTabIfNeeded();
-            }
+            btnLogin.Visible = false;
+            btnLogout.Visible = true;
+            userChip.Visible = true;
+            if (btnLogout.Parent is Panel actions)
+                LayoutHeaderActions(actions);
+
+            // Crash recovery: open Receipt/Return so incomplete Process/Print can resume.
+            OpenPendingRecoveryTabIfNeeded();
         }
 
         private void OpenPendingRecoveryTabIfNeeded()
@@ -748,10 +820,8 @@ namespace BubbyPlanetShowroom
         private void BtnLogout_Click(object sender, EventArgs e)
         {
             HideAllMenus();
-            tabHost.Controls.Clear();
-            sellingPricePage = null;
-            // Keep Media playing in the background. Settings stay shared for every login.
-            tabHost.BringToFront();
+            ReleaseSignedInScreens();
+            LoginForm.SignOut();
 
             lblUser.Text = "";
             CurrentRole = "";
@@ -760,6 +830,39 @@ namespace BubbyPlanetShowroom
             userChip.Visible = false;
             if (btnLogin.Parent is Panel actions)
                 LayoutHeaderActions(actions);
+        }
+
+        /// <summary>
+        /// Drop the previous person's open screens. Receipt and Return were kept
+        /// for the life of the app, so the next login came back as that person.
+        /// Media stays, because playback is shared.
+        /// </summary>
+        private void ReleaseSignedInScreens()
+        {
+            if (activeButton != null)
+            {
+                SetMenuButtonActive(activeButton, false);
+                activeButton = null;
+            }
+
+            tabHost.Controls.Clear();
+            DropPage(receiptPage);
+            receiptPage = null;
+            DropPage(returnPage);
+            returnPage = null;
+            DropPage(sellingPricePage);
+            sellingPricePage = null;
+            tabHost.BringToFront();
+        }
+
+        private static void DropPage(Control? page)
+        {
+            if (page == null)
+                return;
+
+            if (page.Parent != null)
+                page.Parent.Controls.Remove(page);
+            page.Dispose();
         }
 
         private void ApplyRoleAccess(string role)
@@ -777,7 +880,7 @@ namespace BubbyPlanetShowroom
                 else if (role == "Master Admin")
                     show = true;
                 else if (role == "Admin")
-                    show = key is "Add Item" or "Master" or "IN" or "Stock" or "Label" or "Receipt" or "Return" or "Closing Balance";
+                    show = key is "Add Item" or "Master" or "IN" or "Stock" or "Label" or "Receipt" or "Return" or "Return Bills" or "Closing Balance";
                 else if (role == "Cashier")
                     show = key is "Receipt" or "Return" or "IN" or "Stock" or "Label" or "Closing Balance";
 
@@ -790,17 +893,24 @@ namespace BubbyPlanetShowroom
         private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
         {
             mediaPage?.Shutdown();
-            try
+
+            if (Testing.Enabled == true)
             {
-                BackupProgressForm.RunBackupWithUi(this);
             }
-            catch (Exception ex)
+            else 
             {
-                MessageBox.Show(
-                    "Database backup failed.\n\n" + ex.Message,
-                    "Backup Error",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
+                try
+                {
+                    BackupProgressForm.RunBackupWithUi(this);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(
+                        "Database backup failed.\n\n" + ex.Message,
+                        "Backup Error",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                }
             }
         }
     }

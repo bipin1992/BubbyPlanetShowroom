@@ -22,6 +22,7 @@ namespace BubbyPlanetShowroom
         private static readonly Color Slate = Color.FromArgb(15, 23, 42);
         private static readonly Color PrimaryBlue = Color.FromArgb(37, 99, 235);
         private static readonly Color SuccessGreen = Color.FromArgb(22, 163, 74);
+        private static readonly Color RefundRed = Color.FromArgb(220, 38, 38);
         private static readonly Color ResetEnabledColor = Color.FromArgb(217, 119, 6);
         private static readonly Color DisabledButtonColor = Color.FromArgb(156, 163, 175);
         private static readonly Color CardBorder = Color.FromArgb(226, 232, 240);
@@ -40,6 +41,9 @@ namespace BubbyPlanetShowroom
         Label lblTotal = new Label();
         Label lblRefund = new Label();
         Label lblHint = new Label();
+        const string DefaultReturnHint =
+            "Return + optional exchange on same bill  ·  New items ≥ return value  ·  7 days";
+        bool loadedAsSpecialReturn;
         Panel infoCard = new Panel();
 
         DataGridView grid = new DataGridView();
@@ -53,6 +57,8 @@ namespace BubbyPlanetShowroom
         Label lblCalcHint = new Label();
         Label lblPaymentMethod = new Label();
         ComboBox cmbPaymentMethod = new ComboBox();
+        private Color calcAccent = Color.FromArgb(148, 163, 184);
+        private Color processButtonColor = SuccessGreen;
 
         PrintDocument printDoc = new PrintDocument();
         private bool isProcessingReturn = false;
@@ -66,7 +72,20 @@ namespace BubbyPlanetShowroom
         private decimal pendingSettlementAmount = 0;
         private string currentCustomerName = "";
         private string currentCustomerPhone = "";
+        private int currentCustomerId = 0;
+        private int currentOrderId = 0;
+        private bool rewardApplied = false;
+        private decimal rewardDiscountPercent = 0;
+        private int rewardCutoffOrderId = 0;
+        private string rewardOfferKey = "";
+        private bool rewardCheckBusy = false;
+        private bool rewardCheckFailed = false;
         private DateTime currentOrderDate = DateTime.Now;
+        private string currentCouponCode = "";
+        private decimal remainingCouponDiscount = 0;
+        private bool couponAllocatedToLines = false;
+        private string pendingCouponCode = "";
+        private decimal pendingCouponShare = 0;
 
         private sealed class ReturnReceiptLine
         {
@@ -124,15 +143,91 @@ namespace BubbyPlanetShowroom
                 row.Cells["Refund"].Value = refund.ToString("0.00");
             }
 
+            ApplyCouponToRefundPreview();
             CalculateTotalRefund();
         }
 
+        private void ApplyCouponToRefundPreview()
+        {
+            // Exchange: coupon stays on the same bill (new items included).
+            // Do not claw it from the return value, or equal-price swap would ask extra.
+            if (HasExchangeItems())
+                return;
+
+            // Coupon already sits in each unit's saved net (percent on the
+            // discount, or a rupee share written on the line). Refund is that
+            // unit's share. Do not split the coupon again.
+            if (couponAllocatedToLines)
+                return;
+
+            if (remainingCouponDiscount <= 0 || !grid.Columns.Contains("Refund"))
+                return;
+
+            decimal remainingItemsNet = 0;
+            var rows = new List<DataGridViewRow>();
+            var returnedNets = new List<decimal>();
+
+            foreach (DataGridViewRow row in grid.Rows)
+            {
+                if (row.IsNewRow)
+                    continue;
+                if (!decimal.TryParse(row.Cells["net_amount"].Value?.ToString(), out decimal net))
+                    continue;
+                remainingItemsNet += net;
+
+                int returnQty = 0;
+                int.TryParse(row.Cells["ReturnQty"].Value?.ToString(), out returnQty);
+                if (returnQty <= 0)
+                    continue;
+
+                if (!decimal.TryParse(row.Cells["Refund"].Value?.ToString(), out decimal lineRefund))
+                    lineRefund = 0;
+                rows.Add(row);
+                returnedNets.Add(lineRefund);
+            }
+
+            decimal[] shares = ReturnCalculations.AllocateCouponShares(
+                remainingCouponDiscount,
+                remainingItemsNet,
+                returnedNets.ToArray());
+
+            for (int i = 0; i < rows.Count; i++)
+            {
+                decimal cashRefund = ReturnCalculations.RefundAfterCoupon(returnedNets[i], shares[i]);
+                rows[i].Cells["Refund"].Value = cashRefund.ToString("0.00");
+            }
+        }
+
         private bool pendingReturnResumeChecked = false;
+        private string orderIdSnapshot = "";
 
         public Return()
         {
             InitializeUI();
             printDoc.PrintPage += PrintDoc_PrintPage;
+            ParentChanged += (_, _) =>
+            {
+                if (Parent == null)
+                    KeepEnteredWork();
+            };
+        }
+
+        /// <summary>
+        /// Tab switch removes this page from the host. Commit the open cell
+        /// so return qty and exchange lines are still here when the user comes back.
+        /// </summary>
+        public void KeepEnteredWork()
+        {
+            try
+            {
+                CommitGridEdits();
+                if (dgvExchange != null && dgvExchange.IsCurrentCellInEditMode)
+                    dgvExchange.EndEdit();
+            }
+            catch
+            {
+                // Leaving the tab must not wipe the return the user already entered.
+            }
         }
 
         private void InitializeUI()
@@ -164,7 +259,7 @@ namespace BubbyPlanetShowroom
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 112f)); // summary
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 10f));  // gap
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));  // grids
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 136f)); // footer calc + action
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 148f)); // footer: dena / lena
             Controls.Add(root);
 
             // ----- Page header -----
@@ -198,7 +293,7 @@ namespace BubbyPlanetShowroom
                 TextAlign = ContentAlignment.MiddleLeft
             };
 
-            lblHint.Text = "Return + optional exchange on same bill  ·  New items ≥ return value  ·  7 days";
+            lblHint.Text = DefaultReturnHint;
             lblHint.Font = hintFont;
             lblHint.ForeColor = MutedText;
             lblHint.AutoSize = false;
@@ -385,7 +480,7 @@ namespace BubbyPlanetShowroom
             Panel processHost = new Panel
             {
                 Dock = DockStyle.Right,
-                Width = 196,
+                Width = 230,
                 BackColor = Color.White,
                 Padding = new Padding(8, 0, 8, 0)
             };
@@ -400,33 +495,36 @@ namespace BubbyPlanetShowroom
             calcPanel.Paint += (_, e) =>
             {
                 if (calcPanel.Width <= 0 || calcPanel.Height <= 0) return;
+                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 using Pen p = new Pen(CardBorder);
                 e.Graphics.DrawRectangle(p, 0, 0, calcPanel.Width - 1, calcPanel.Height - 1);
+                using SolidBrush accent = new SolidBrush(calcAccent);
+                e.Graphics.FillRectangle(accent, 0, 0, 8, calcPanel.Height);
             };
 
-            lblCalcReturn.Text = "Return value: ₹ 0.00";
-            lblCalcReturn.Font = new Font("Segoe UI Semibold", 10f, FontStyle.Bold);
-            lblCalcReturn.ForeColor = Slate;
-            lblCalcReturn.Location = new Point(10, 8);
-            lblCalcReturn.AutoSize = true;
-
-            lblCalcNew.Text = "New items: ₹ 0.00";
-            lblCalcNew.Font = new Font("Segoe UI Semibold", 10f, FontStyle.Bold);
-            lblCalcNew.ForeColor = PrimaryBlue;
-            lblCalcNew.Location = new Point(10, 34);
-            lblCalcNew.AutoSize = true;
-
-            lblCalcBalance.Text = "Balance due: ₹ 0.00";
-            lblCalcBalance.Font = new Font("Segoe UI Semibold", 12f, FontStyle.Bold);
-            lblCalcBalance.ForeColor = SuccessGreen;
-            lblCalcBalance.Location = new Point(10, 60);
+            lblCalcBalance.Text = "Pehle return qty daalo";
+            lblCalcBalance.Font = new Font("Segoe UI Semibold", 16f, FontStyle.Bold);
+            lblCalcBalance.ForeColor = Slate;
+            lblCalcBalance.Location = new Point(18, 8);
             lblCalcBalance.AutoSize = true;
 
-            lblCalcHint.Text = "Pure return = refund  ·  Exchange = same bill, pay only extra";
-            lblCalcHint.Font = new Font("Segoe UI", 8f);
+            lblCalcReturn.Text = "Wapas items: ₹ 0.00";
+            lblCalcReturn.Font = new Font("Segoe UI", 9f);
+            lblCalcReturn.ForeColor = MutedText;
+            lblCalcReturn.Location = new Point(18, 44);
+            lblCalcReturn.AutoSize = true;
+
+            lblCalcNew.Text = "Naye items: ₹ 0.00";
+            lblCalcNew.Font = new Font("Segoe UI", 9f);
+            lblCalcNew.ForeColor = MutedText;
+            lblCalcNew.Location = new Point(180, 44);
+            lblCalcNew.AutoSize = true;
+
+            lblCalcHint.Text = "Customer ko dena hai, ya customer se lena hai — yahan amount ke sath dikhega.";
+            lblCalcHint.Font = new Font("Segoe UI", 8.5f);
             lblCalcHint.ForeColor = MutedText;
             lblCalcHint.AutoSize = true;
-            lblCalcHint.Location = new Point(320, 8);
+            lblCalcHint.Location = new Point(18, 68);
 
             lblPaymentMethod.Text = "Payment:";
             lblPaymentMethod.Font = new Font("Segoe UI Semibold", 9f, FontStyle.Bold);
@@ -437,7 +535,7 @@ namespace BubbyPlanetShowroom
 
             cmbPaymentMethod.DropDownStyle = ComboBoxStyle.DropDownList;
             cmbPaymentMethod.Items.AddRange(new object[] { "Cash", "Online" });
-            cmbPaymentMethod.SelectedIndex = 0;
+            cmbPaymentMethod.SelectedIndex = -1;
             cmbPaymentMethod.Size = new Size(120, 28);
             cmbPaymentMethod.Font = new Font("Segoe UI", 9.5f);
             cmbPaymentMethod.Location = new Point(118, 60);
@@ -451,7 +549,7 @@ namespace BubbyPlanetShowroom
             calcPanel.Controls.Add(cmbPaymentMethod);
             calcPanel.Resize += (_, _) => LayoutReturnFooterControls(calcPanel);
 
-            StyleButton(btnProcess, "Process", DisabledButtonColor, 180, 44);
+            StyleButton(btnProcess, "Process", DisabledButtonColor, 210, 44);
             btnProcess.Enabled = false;
             btnProcess.Click += BtnProcess_Click;
             processHost.Resize += (_, _) =>
@@ -594,6 +692,7 @@ namespace BubbyPlanetShowroom
             dgvExchange.Columns.Add("AutoDiscount", "AutoDiscount");
             dgvExchange.Columns.Add("ManualDiscount", "ManualDiscount");
             dgvExchange.Columns.Add("DiscountManual", "DiscountManual");
+            dgvExchange.Columns.Add("RewardDiscount", "RewardDiscount");
             dgvExchange.Columns["ItemId"].Visible = false;
             dgvExchange.Columns["Taxable"].Visible = false;
             dgvExchange.Columns["GstAmt"].Visible = false;
@@ -601,6 +700,8 @@ namespace BubbyPlanetShowroom
             dgvExchange.Columns["AutoDiscount"].Visible = false;
             dgvExchange.Columns["ManualDiscount"].Visible = false;
             dgvExchange.Columns["DiscountManual"].Visible = false;
+            dgvExchange.Columns["RewardDiscount"].Visible = false;
+            dgvExchange.Columns["RewardDiscount"].ReadOnly = true;
             dgvExchange.Columns["Qty"].ReadOnly = false;
             dgvExchange.Columns["Discount"].ReadOnly = false;
             dgvExchange.Columns["ItemName"].ReadOnly = true;
@@ -696,16 +797,26 @@ namespace BubbyPlanetShowroom
 
         private void LoadOrder(int parsedOrderId)
         {
+            lblHint.Text = DefaultReturnHint;
+            loadedAsSpecialReturn = false;
+
             using (MySqlConnection con = DB.GetConnection())
             {
                 con.Open();
+                EnsureOrderCouponColumns(con);
+                DB.EnsureSpecialCustomerSchema(con);
 
                 string orderQuery =
                 @"SELECT 
                     o.subtotal AS subtotal,
                     o.total_tax AS tax,
                     o.grand_total AS grand_total,
+                    IFNULL(o.coupon_code, '') AS coupon_code,
+                    IFNULL(o.coupon_discount, 0) AS coupon_discount,
+                    IFNULL(o.coupon_allocated, 0) AS coupon_allocated,
+                    IFNULL(o.special_return_open, 0) AS special_return_open,
                     o.date_added,
+                    c.id AS customer_id,
                     c.first_name,
                     c.sur_name,
                     c.phone
@@ -722,8 +833,15 @@ namespace BubbyPlanetShowroom
                     {
                         DateTime orderDate = Convert.ToDateTime(dr["date_added"]);
                         currentOrderDate = orderDate;
+                        currentOrderId = parsedOrderId;
+                        currentCustomerId = Convert.ToInt32(dr["customer_id"]);
                         currentCustomerName = (dr["first_name"] + " " + dr["sur_name"]).Trim();
                         currentCustomerPhone = dr["phone"]?.ToString()?.Trim() ?? "";
+                        rewardApplied = false;
+                        rewardDiscountPercent = 0;
+                        rewardCutoffOrderId = 0;
+                        rewardOfferKey = "";
+                        rewardCheckFailed = false;
 
                         lblCustomer.Text = "Customer: " + (string.IsNullOrWhiteSpace(currentCustomerName) ? "—" : currentCustomerName);
                         lblPhone.Text = "Phone: " + (string.IsNullOrWhiteSpace(currentCustomerPhone) ? "—" : currentCustomerPhone);
@@ -732,12 +850,20 @@ namespace BubbyPlanetShowroom
                         decimal subtotal = Convert.ToDecimal(dr["subtotal"].ToString());
                         decimal tax = Convert.ToDecimal(dr["tax"].ToString());
                         decimal total = Convert.ToDecimal(dr["grand_total"].ToString());
+                        currentCouponCode = CouponCalculations.NormalizeCode(dr["coupon_code"]?.ToString());
+                        remainingCouponDiscount = CouponCalculations.ToAmount(dr["coupon_discount"]);
+                        couponAllocatedToLines = CouponCalculations.ToBool(dr["coupon_allocated"]);
 
                         lblSubtotal.Text = "Subtotal: ₹ " + subtotal.ToString("0.00");
                         lblTax.Text = "Tax: ₹ " + tax.ToString("0.00");
-                        lblTotal.Text = "Order Total: ₹ " + total.ToString("0.00");
+                        if (!string.IsNullOrWhiteSpace(currentCouponCode) && remainingCouponDiscount > 0)
+                            lblTotal.Text = "Paid: ₹ " + total.ToString("0.00") +
+                                $"  (Coupon {currentCouponCode} -₹{remainingCouponDiscount:0.00})";
+                        else
+                            lblTotal.Text = "Order Total: ₹ " + total.ToString("0.00");
 
-                        if (!IsReturnAllowedWithin7Days(orderDate))
+                        bool specialOpen = CouponCalculations.ToBool(dr["special_return_open"]);
+                        if (!SpecialCustomerRules.CanProcessReturn(orderDate, DateTime.Now, specialOpen))
                         {
                             MessageBox.Show("Return allowed only within 7 days. 8th day se return allowed nahi hai.");
                             grid.DataSource = null;
@@ -750,6 +876,10 @@ namespace BubbyPlanetShowroom
                             btnReset.BackColor = ResetEnabledColor;
                             return;
                         }
+
+                        loadedAsSpecialReturn = specialOpen && !IsReturnAllowedWithin7Days(orderDate);
+                        if (loadedAsSpecialReturn)
+                            lblHint.Text = "Special return — 7 day window band hai, Master Admin ne allow kiya hai";
                     }
                     else
                     {
@@ -775,6 +905,7 @@ namespace BubbyPlanetShowroom
                     od.taxable_amount,
                     od.gst_amount,
                     od.net_amount,
+                    IFNULL(od.coupon_share, 0) AS coupon_share,
                     IFNULL(od.is_exchange, 0) AS is_exchange
                 FROM inv_order_details od
                 JOIN inv_items_master i ON i.id = od.item_id
@@ -821,10 +952,6 @@ namespace BubbyPlanetShowroom
                         "Neeche pehle returned / exchange items ka detail dikh raha hai.");
                     SetProcessEnabled(false);
                 }
-                else
-                {
-                    SetProcessEnabled(true);
-                }
             }
         }
 
@@ -842,7 +969,7 @@ namespace BubbyPlanetShowroom
         private void SetProcessEnabled(bool enabled)
         {
             btnProcess.Enabled = enabled;
-            btnProcess.BackColor = enabled ? SuccessGreen : DisabledButtonColor;
+            btnProcess.BackColor = enabled ? processButtonColor : DisabledButtonColor;
         }
 
         private void SetRefundDisplay(decimal amount)
@@ -858,13 +985,55 @@ namespace BubbyPlanetShowroom
             if (!grid.Columns.Contains("Refund"))
                 return 0;
 
+            bool addCouponBack = couponAllocatedToLines && HasExchangeItems();
             foreach (DataGridViewRow row in grid.Rows)
             {
                 if (row.IsNewRow) continue;
                 if (decimal.TryParse(row.Cells["Refund"].Value?.ToString(), out decimal val))
                     total += val;
+                if (addCouponBack)
+                    total += CouponShareOnReturnedUnits(row);
             }
             return Round2(total);
+        }
+
+        /// <summary>
+        /// Value leaving the bill, in the same rupees the reward total uses.
+        /// Coupon already inside the line net stays there. The extra coupon
+        /// add-back used for an equal exchange is not part of this.
+        /// </summary>
+        private decimal RewardReturnAmount()
+        {
+            decimal total = 0;
+            if (!grid.Columns.Contains("Refund"))
+                return 0;
+
+            foreach (DataGridViewRow row in grid.Rows)
+            {
+                if (row.IsNewRow)
+                    continue;
+                if (decimal.TryParse(row.Cells["Refund"].Value?.ToString(), out decimal val))
+                    total += val;
+            }
+
+            return Round2(total);
+        }
+
+        private decimal CouponShareOnReturnedUnits(DataGridViewRow row)
+        {
+            if (!grid.Columns.Contains("coupon_share"))
+                return 0;
+
+            decimal share = 0;
+            decimal.TryParse(row.Cells["coupon_share"].Value?.ToString(), out share);
+            int qty = 0;
+            int returned = 0;
+            int returnNow = 0;
+            int.TryParse(row.Cells["qty"].Value?.ToString(), out qty);
+            int.TryParse(row.Cells["return_qty"].Value?.ToString(), out returned);
+            int.TryParse(row.Cells["ReturnQty"].Value?.ToString(), out returnNow);
+            int remaining = qty - returned;
+            return CouponCalculations.CouponShareForUnits(share, remaining, returnNow);
         }
 
         private decimal GetCurrentExchangeValue()
@@ -881,95 +1050,676 @@ namespace BubbyPlanetShowroom
 
         private bool HasExchangeItems() => dgvExchange.Rows.Count > 0;
 
+        private decimal GetOrderItemsNet()
+        {
+            decimal total = 0;
+            if (grid == null || !grid.Columns.Contains("net_amount"))
+                return 0;
+
+            foreach (DataGridViewRow row in grid.Rows)
+            {
+                if (row.IsNewRow)
+                    continue;
+                if (decimal.TryParse(row.Cells["net_amount"].Value?.ToString(), out decimal net))
+                    total += net;
+            }
+            return Round2(total);
+        }
+
+        /// <summary>
+        /// Cash given back when new items are cheaper. Never more than the bill still holds after coupon.
+        /// </summary>
+        private decimal ExchangeRefundAmount(ExchangeSummary summary)
+        {
+            decimal refund = summary.Shortfall;
+            if (refund <= 0)
+                return 0;
+
+            decimal cap = couponAllocatedToLines
+                ? GetOrderItemsNet()
+                : CouponCalculations.BilledSale(GetOrderItemsNet(), remainingCouponDiscount);
+            return refund > cap ? cap : refund;
+        }
+
+        private sealed class ExchangeRewardOffer
+        {
+            public string Phone { get; init; } = "";
+            public decimal PreviousPurchase { get; init; }
+            public decimal ReturnAmount { get; init; }
+            public decimal ExchangeBeforeReward { get; init; }
+            public decimal EligiblePurchase { get; init; }
+            public decimal Percent { get; init; }
+            public int CutoffOrderId { get; init; }
+            public string Key { get; init; } = "";
+        }
+
+        /// <summary>
+        /// Same reward check as the receipt screen. The mobile is already on the bill.
+        /// New items are the current bill. The value being returned is subtracted.
+        /// Coupon is not part of this total.
+        /// </summary>
+        private void SyncExchangeReward()
+        {
+            if (isProcessingReturn)
+                return;
+
+            if (!HasExchangeItems() || !TryRewardPhone(out string phone))
+            {
+                rewardOfferKey = "";
+                if (rewardApplied || rewardDiscountPercent > 0)
+                    RemoveExchangeReward();
+                return;
+            }
+
+            if (!TryBuildRewardOffer(phone, out ExchangeRewardOffer offer))
+            {
+                if (rewardApplied)
+                {
+                    rewardOfferKey = "";
+                    RemoveExchangeReward();
+                }
+                return;
+            }
+
+            decimal offeredPercent = AutoDiscountHelper.ClampDiscount(offer.Percent);
+            if (rewardApplied)
+            {
+                if (offeredPercent == rewardDiscountPercent && HasNormalExchangeItem())
+                {
+                    StampExchangeReward(offeredPercent);
+                    return;
+                }
+
+                rewardOfferKey = "";
+                RemoveExchangeReward();
+            }
+
+            if (offer.Key == rewardOfferKey)
+                return;
+
+            rewardOfferKey = offer.Key;
+            AskExchangeReward(offer);
+        }
+
+        private bool TryRewardPhone(out string phone)
+        {
+            phone = (currentCustomerPhone ?? "").Trim();
+            if (!SpecialCustomerRules.IsRewardMobile(phone))
+                phone = CouponCustomerAccess.NormalizePhone(currentCustomerPhone);
+            return SpecialCustomerRules.IsRewardMobile(phone);
+        }
+
+        private bool TryBuildRewardOffer(string phone, out ExchangeRewardOffer offer)
+        {
+            offer = new ExchangeRewardOffer();
+            decimal exchangeBefore = ExchangeValueBeforeReward();
+            if (exchangeBefore <= 0)
+                return false;
+
+            try
+            {
+                using MySqlConnection conn = DB.GetConnection();
+                conn.Open();
+                DB.EnsureSpecialCustomerSchema(conn);
+
+                int rewardLastOrderId = 0;
+                decimal returnAdjust = 0;
+                using (var customerCmd = new MySqlCommand(@"
+                    SELECT IFNULL(reward_last_order_id, 0),
+                           IFNULL(reward_return_adjust, 0)
+                    FROM inv_customers
+                    WHERE phone=@phone
+                    LIMIT 1", conn))
+                {
+                    customerCmd.Parameters.AddWithValue("@phone", phone);
+                    using var reader = customerCmd.ExecuteReader();
+                    if (reader.Read())
+                    {
+                        rewardLastOrderId = Convert.ToInt32(reader.GetValue(0));
+                        returnAdjust = Convert.ToDecimal(reader.GetValue(1));
+                    }
+                }
+
+                decimal previousPurchase;
+                using (var sumCmd = new MySqlCommand(@"
+                    SELECT IFNULL(SUM(o.grand_total), 0)
+                    FROM inv_orders o
+                    INNER JOIN inv_customers c ON c.id = o.customer_id
+                    WHERE c.phone=@phone
+                      AND o.id > @lastRewardOrderId", conn))
+                {
+                    sumCmd.Parameters.AddWithValue("@phone", phone);
+                    sumCmd.Parameters.AddWithValue("@lastRewardOrderId", rewardLastOrderId);
+                    previousPurchase = Round2(Convert.ToDecimal(sumCmd.ExecuteScalar()) + returnAdjust);
+                }
+
+                decimal returnNow = RewardReturnAmount();
+                decimal eligible = ReturnCalculations.EligibleRewardPurchase(
+                    previousPurchase,
+                    exchangeBefore,
+                    returnNow);
+
+                if (!TryGetRewardRule(conn, eligible, out decimal percent))
+                    return false;
+
+                int cutoff = currentOrderId;
+                using (var maxCmd = new MySqlCommand(@"
+                    SELECT IFNULL(MAX(o.id), 0)
+                    FROM inv_orders o
+                    INNER JOIN inv_customers c ON c.id = o.customer_id
+                    WHERE c.phone=@phone", conn))
+                {
+                    maxCmd.Parameters.AddWithValue("@phone", phone);
+                    int latest = Convert.ToInt32(maxCmd.ExecuteScalar());
+                    if (latest > cutoff)
+                        cutoff = latest;
+                }
+
+                offer = new ExchangeRewardOffer
+                {
+                    Phone = phone,
+                    PreviousPurchase = previousPurchase,
+                    ReturnAmount = returnNow,
+                    ExchangeBeforeReward = exchangeBefore,
+                    EligiblePurchase = eligible,
+                    Percent = percent,
+                    CutoffOrderId = cutoff,
+                    Key = phone
+                        + "|" + MoneyKey(eligible)
+                        + "|" + MoneyKey(exchangeBefore)
+                        + "|" + MoneyKey(percent)
+                };
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (!rewardCheckFailed)
+                {
+                    rewardCheckFailed = true;
+                    MessageBox.Show("Reward check failed.\n" + ex.Message);
+                }
+                return false;
+            }
+        }
+
+        private static long MoneyKey(decimal value)
+        {
+            return (long)Math.Round(value * 100m, MidpointRounding.AwayFromZero);
+        }
+
+        private static bool TryGetRewardRule(MySqlConnection conn, decimal amount, out decimal discountPercent)
+        {
+            return TryGetRewardRule(conn, null, amount, out discountPercent, out _);
+        }
+
+        private static bool TryGetRewardRule(
+            MySqlConnection conn,
+            MySqlTransaction? transaction,
+            decimal amount,
+            out decimal discountPercent,
+            out decimal minPurchase)
+        {
+            discountPercent = 0;
+            minPurchase = 0;
+            using var cmd = transaction == null
+                ? new MySqlCommand(@"
+                SELECT discount_percent, min_purchase
+                FROM inv_reward_discount_rules
+                WHERE min_purchase <= @amt
+                  AND is_active = 1
+                ORDER BY min_purchase DESC
+                LIMIT 1", conn)
+                : new MySqlCommand(@"
+                SELECT discount_percent, min_purchase
+                FROM inv_reward_discount_rules
+                WHERE min_purchase <= @amt
+                  AND is_active = 1
+                ORDER BY min_purchase DESC
+                LIMIT 1", conn, transaction);
+            cmd.Parameters.AddWithValue("@amt", amount);
+            using var reader = cmd.ExecuteReader();
+            if (!reader.Read())
+                return false;
+
+            discountPercent = Convert.ToDecimal(reader["discount_percent"]);
+            minPurchase = Convert.ToDecimal(reader["min_purchase"]);
+            return discountPercent > 0;
+        }
+
+        private void AskExchangeReward(ExchangeRewardOffer offer)
+        {
+            DialogResult dr = MessageBox.Show(
+                "🎉 Reward Available!\n\n" +
+                "Previous Purchase : ₹" + offer.PreviousPurchase.ToString("N2") + "\n" +
+                "Return            : ₹" + offer.ReturnAmount.ToString("N2") + "\n" +
+                "Current Bill      : ₹" + offer.ExchangeBeforeReward.ToString("N2") + "\n" +
+                "-----------------------------\n" +
+                "Eligible Amount   : ₹" + offer.EligiblePurchase.ToString("N2") + "\n\n" +
+                "Reward Discount   : " + offer.Percent.ToString("0.##") + "%\n\n" +
+                "Do you want to redeem this reward discount?",
+                "Reward Program",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information);
+
+            if (dr != DialogResult.Yes)
+            {
+                // A resumed exchange can still be showing the old reward price.
+                foreach (DataGridViewRow row in dgvExchange.Rows)
+                {
+                    if (!row.IsNewRow && !IsExchangeManualDiscountRow(row))
+                        RecalcExchangeRow(row);
+                }
+                return;
+            }
+
+            if (!HasNormalExchangeItem())
+            {
+                MessageBox.Show(
+                    "Is bill par sirf sale item hai.\nReward sale item par nahi lagta, isliye yeh reward agle bill ke liye bacha rahega.",
+                    "Reward Program",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+
+            rewardCutoffOrderId = offer.CutoffOrderId;
+            StampExchangeReward(offer.Percent);
+        }
+
+        private void StampExchangeReward(decimal percent)
+        {
+            rewardApplied = true;
+            rewardDiscountPercent = AutoDiscountHelper.ClampDiscount(percent);
+            foreach (DataGridViewRow row in dgvExchange.Rows)
+            {
+                if (row.IsNewRow)
+                    continue;
+                decimal wanted = IsExchangeManualDiscountRow(row) ? 0 : rewardDiscountPercent;
+                decimal.TryParse(row.Cells["RewardDiscount"].Value?.ToString(), out decimal current);
+                if (current == wanted)
+                    continue;
+                row.Cells["RewardDiscount"].Value = wanted;
+                RecalcExchangeRow(row);
+            }
+        }
+
+        private void RemoveExchangeReward()
+        {
+            rewardApplied = false;
+            rewardDiscountPercent = 0;
+            rewardCutoffOrderId = 0;
+
+            if (!dgvExchange.Columns.Contains("RewardDiscount"))
+                return;
+
+            foreach (DataGridViewRow row in dgvExchange.Rows)
+            {
+                if (row.IsNewRow)
+                    continue;
+                decimal.TryParse(row.Cells["RewardDiscount"].Value?.ToString(), out decimal reward);
+                if (reward == 0)
+                    continue;
+                row.Cells["RewardDiscount"].Value = 0;
+                RecalcExchangeRow(row);
+            }
+        }
+
+        private bool HasNormalExchangeItem()
+        {
+            foreach (DataGridViewRow row in dgvExchange.Rows)
+            {
+                if (row.IsNewRow)
+                    continue;
+                if (!IsExchangeManualDiscountRow(row))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private decimal ExchangeValueBeforeReward()
+        {
+            decimal total = 0;
+            foreach (DataGridViewRow row in dgvExchange.Rows)
+            {
+                if (row.IsNewRow)
+                    continue;
+                decimal.TryParse(row.Cells["Price"].Value?.ToString(), out decimal price);
+                decimal.TryParse(row.Cells["GstPercent"].Value?.ToString(), out decimal gstPercent);
+                int.TryParse(row.Cells["Qty"].Value?.ToString(), out int qty);
+                if (qty <= 0)
+                    continue;
+
+                decimal discount;
+                if (IsExchangeManualDiscountRow(row))
+                    decimal.TryParse(row.Cells["ManualDiscount"].Value?.ToString(), out discount);
+                else
+                    decimal.TryParse(row.Cells["AutoDiscount"].Value?.ToString(), out discount);
+
+                discount = AutoDiscountHelper.ClampDiscount(discount);
+                ReturnCalculations.CalculateLineAmounts(
+                    price, gstPercent, discount, qty,
+                    out _, out _, out _, out decimal net);
+                total += net;
+            }
+
+            return Round2(total);
+        }
+
+        private void SaveExchangeRewardCutoff(
+            MySqlConnection con,
+            MySqlTransaction transaction,
+            int orderId,
+            decimal levelRemaining)
+        {
+            TryRewardPhone(out string phone);
+            if (currentCustomerId <= 0 && phone.Length == 0)
+                return;
+
+            int cutoff = rewardCutoffOrderId < orderId ? orderId : rewardCutoffOrderId;
+            string latestWhere = phone.Length > 0 ? "c.phone=@phone" : "c.id=@customerId";
+            using (var maxCmd = new MySqlCommand(@"
+                SELECT IFNULL(MAX(o.id), 0)
+                FROM inv_orders o
+                INNER JOIN inv_customers c ON c.id = o.customer_id
+                WHERE " + latestWhere, con, transaction))
+            {
+                maxCmd.Parameters.AddWithValue("@phone", phone);
+                maxCmd.Parameters.AddWithValue("@customerId", currentCustomerId);
+                int latest = Convert.ToInt32(maxCmd.ExecuteScalar());
+                if (latest > cutoff)
+                    cutoff = latest;
+            }
+
+            string where = currentCustomerId > 0 && phone.Length > 0
+                ? "id=@customerId OR phone=@phone"
+                : currentCustomerId > 0
+                    ? "id=@customerId"
+                    : "phone=@phone";
+
+            using var cmd = new MySqlCommand(
+                "UPDATE inv_customers SET reward_last_order_id=@last, reward_return_adjust=@level WHERE " + where,
+                con,
+                transaction);
+            cmd.Parameters.AddWithValue("@last", cutoff);
+            cmd.Parameters.AddWithValue("@level", levelRemaining);
+            cmd.Parameters.AddWithValue("@customerId", currentCustomerId);
+            cmd.Parameters.AddWithValue("@phone", phone);
+            cmd.ExecuteNonQuery();
+        }
+
+        /// <summary>
+        /// Eligible total at save time, before this bill's new grand total is treated
+        /// as already counted. Same pieces as the reward popup: open purchases,
+        /// minus this return, plus the new items before the reward percent.
+        /// </summary>
+        private decimal EligibleRewardAtSave(
+            MySqlConnection con,
+            MySqlTransaction transaction,
+            int orderId,
+            decimal grandBefore,
+            decimal grandAfter)
+        {
+            TryRewardPhone(out string phone);
+            int rewardLastOrderId = 0;
+            decimal returnAdjust = 0;
+            string lookup = phone.Length > 0 ? "phone=@phone" : "id=@customerId";
+            using (var customerCmd = new MySqlCommand(
+                "SELECT IFNULL(reward_last_order_id,0), IFNULL(reward_return_adjust,0) FROM inv_customers WHERE "
+                + lookup + " LIMIT 1",
+                con,
+                transaction))
+            {
+                customerCmd.Parameters.AddWithValue("@phone", phone);
+                customerCmd.Parameters.AddWithValue("@customerId", currentCustomerId);
+                using var reader = customerCmd.ExecuteReader();
+                if (reader.Read())
+                {
+                    rewardLastOrderId = Convert.ToInt32(reader.GetValue(0));
+                    returnAdjust = Convert.ToDecimal(reader.GetValue(1));
+                }
+            }
+
+            decimal bills = 0;
+            string billWhere = phone.Length > 0 ? "c.phone=@phone" : "c.id=@customerId";
+            using (var sumCmd = new MySqlCommand(@"
+                SELECT IFNULL(SUM(o.grand_total), 0)
+                FROM inv_orders o
+                INNER JOIN inv_customers c ON c.id = o.customer_id
+                WHERE " + billWhere + " AND o.id > @last",
+                con,
+                transaction))
+            {
+                sumCmd.Parameters.AddWithValue("@phone", phone);
+                sumCmd.Parameters.AddWithValue("@customerId", currentCustomerId);
+                sumCmd.Parameters.AddWithValue("@last", rewardLastOrderId);
+                bills = Convert.ToDecimal(sumCmd.ExecuteScalar());
+            }
+
+            // This order's grand total is already the saved one. Put the old total
+            // back so the return and the new items are applied once, below.
+            if (orderId > rewardLastOrderId)
+                bills = bills - grandAfter + grandBefore;
+
+            return ReturnCalculations.EligibleRewardPurchase(
+                Round2(bills + returnAdjust),
+                ExchangeValueBeforeReward(),
+                RewardReturnAmount());
+        }
+
+        /// <summary>
+        /// A bill after the last reward already drops out of the next total when
+        /// its grand total is saved lower. A bill at or before that reward does
+        /// not, so the change in its grand total is kept on the customer:
+        /// the return comes off, and new items added after that return go on.
+        /// Redeeming a reward stores whatever is still above that slab instead.
+        /// </summary>
+        private void ApplyOutOfWindowReturnToReward(
+            MySqlConnection con,
+            MySqlTransaction transaction,
+            int orderId,
+            decimal grandBefore,
+            decimal grandAfter)
+        {
+            TryRewardPhone(out string phone);
+            if (currentCustomerId <= 0 && phone.Length == 0)
+                return;
+
+            string lookup = phone.Length > 0 ? "phone=@phone" : "id=@customerId";
+            int rewardLastOrderId = 0;
+            using (var read = new MySqlCommand(
+                "SELECT IFNULL(reward_last_order_id,0) FROM inv_customers WHERE " + lookup + " LIMIT 1",
+                con,
+                transaction))
+            {
+                read.Parameters.AddWithValue("@phone", phone);
+                read.Parameters.AddWithValue("@customerId", currentCustomerId);
+                object? last = read.ExecuteScalar();
+                if (last != null && last != DBNull.Value)
+                    rewardLastOrderId = Convert.ToInt32(last);
+            }
+
+            if (orderId > rewardLastOrderId)
+                return;
+
+            decimal delta = Round2(grandAfter - grandBefore);
+            if (delta == 0)
+                return;
+
+            string where = currentCustomerId > 0 && phone.Length > 0
+                ? "id=@customerId OR phone=@phone"
+                : currentCustomerId > 0
+                    ? "id=@customerId"
+                    : "phone=@phone";
+
+            using var cmd = new MySqlCommand(
+                "UPDATE inv_customers SET reward_return_adjust=ROUND(IFNULL(reward_return_adjust,0)+@delta,2) WHERE " + where,
+                con,
+                transaction);
+            cmd.Parameters.AddWithValue("@delta", delta);
+            cmd.Parameters.AddWithValue("@customerId", currentCustomerId);
+            cmd.Parameters.AddWithValue("@phone", phone);
+            cmd.ExecuteNonQuery();
+        }
+
         private void RefreshExchangeCalculation()
         {
+            if (!rewardCheckBusy)
+            {
+                rewardCheckBusy = true;
+                try
+                {
+                    SyncExchangeReward();
+                }
+                finally
+                {
+                    rewardCheckBusy = false;
+                }
+            }
+
             decimal returnValue = GetCurrentReturnValue();
             decimal newValue = GetCurrentExchangeValue();
             ExchangeSummary summary = ReturnCalculations.CalculateExchange(returnValue, newValue);
 
-            lblCalcReturn.Text = "Return value: ₹ " + summary.ReturnValue.ToString("0.00");
-            lblCalcNew.Text = "New items: ₹ " + summary.NewItemsValue.ToString("0.00");
+            lblCalcReturn.Text = "Wapas items: ₹ " + summary.ReturnValue.ToString("0.00");
+            lblCalcNew.Text = "Naye items: ₹ " + summary.NewItemsValue.ToString("0.00");
 
-            if (summary.NewItemsValue <= 0)
+            if (summary.ReturnValue <= 0 && summary.NewItemsValue <= 0)
             {
-                lblCalcBalance.Text = "Refund to customer: ₹ " + summary.ReturnValue.ToString("0.00");
-                lblCalcBalance.ForeColor = summary.ReturnValue > 0 ? SuccessGreen : Slate;
-                lblCalcHint.Text = "Pure return mode.\nAdd exchange items to keep same bill.";
-                btnProcess.Text = "Process Return";
-                UpdateSettlementPaymentUi(
-                    summary.ReturnValue > 0 ? "refund" : "",
-                    summary.ReturnValue);
+                SetMoneyAction(
+                    "Pehle return qty daalo",
+                    "Customer ko dena hai, ya customer se lena hai — yahan amount ke sath dikhega.",
+                    Slate,
+                    Color.FromArgb(148, 163, 184));
+                processButtonColor = SuccessGreen;
+                SetProcessButtonText("Process");
+                UpdateSettlementPaymentUi("", 0);
+            }
+            else if (summary.NewItemsValue <= 0)
+            {
+                processButtonColor = RefundRed;
+                SetMoneyAction(
+                    "Customer ko dena hai   ₹ " + summary.ReturnValue.ToString("0.00"),
+                    "Wapas items ₹ " + summary.ReturnValue.ToString("0.00") + ". Koi naya item nahi. Yeh poora paisa customer ko wapas do.",
+                    RefundRed,
+                    RefundRed);
+                SetProcessButtonText("Process Return");
+                UpdateSettlementPaymentUi("refund", summary.ReturnValue);
             }
             else if (summary.Shortfall > 0)
             {
-                lblCalcBalance.Text = "Short by: ₹ " + summary.Shortfall.ToString("0.00");
-                lblCalcBalance.ForeColor = Color.FromArgb(220, 38, 38);
-                lblCalcHint.Text =
-                    "Process band — new items value return se kam hai.\n" +
-                    "Aur / mehange items add karein.";
-                btnProcess.Text = "Cannot Process";
-                UpdateSettlementPaymentUi("", 0);
+                decimal kam = ExchangeRefundAmount(summary);
+                processButtonColor = RefundRed;
+                SetMoneyAction(
+                    "Customer ko dena hai   ₹ " + kam.ToString("0.00"),
+                    "Wapas ₹ " + summary.ReturnValue.ToString("0.00")
+                        + " − Naye ₹ " + summary.NewItemsValue.ToString("0.00")
+                        + " = ₹ " + kam.ToString("0.00")
+                        + ". Naye items saste hain, farak customer ko do.",
+                    RefundRed,
+                    RefundRed);
+                SetProcessButtonText("Process Exchange");
+                UpdateSettlementPaymentUi("refund", kam);
+            }
+            else if (summary.BalanceDue > 0)
+            {
+                string couponNote = remainingCouponDiscount > 0 && !string.IsNullOrWhiteSpace(currentCouponCode)
+                    ? "  Coupon " + currentCouponCode + " (-₹" + remainingCouponDiscount.ToString("0.00") + ") bill pe rehta hai."
+                    : "";
+                SetMoneyAction(
+                    "Customer se lena hai   ₹ " + summary.BalanceDue.ToString("0.00"),
+                    "Naye ₹ " + summary.NewItemsValue.ToString("0.00")
+                        + " − Wapas ₹ " + summary.ReturnValue.ToString("0.00")
+                        + " = ₹ " + summary.BalanceDue.ToString("0.00")
+                        + ". Naye items mehange hain, extra customer se lo." + couponNote,
+                    SuccessGreen,
+                    SuccessGreen);
+                processButtonColor = SuccessGreen;
+                SetProcessButtonText("Process Exchange");
+                UpdateSettlementPaymentUi("collect", summary.BalanceDue);
             }
             else
             {
-                lblCalcBalance.Text = "Balance due (collect): ₹ " + summary.BalanceDue.ToString("0.00");
-                lblCalcBalance.ForeColor = PrimaryBlue;
-                lblCalcHint.Text = summary.BalanceDue == 0
-                    ? "Even exchange — no money move.\nSame bill updated + printed."
-                    : "Customer pays only the extra.\nCash = counter cash badhega.";
-                btnProcess.Text = "Process Exchange";
-                UpdateSettlementPaymentUi(
-                    summary.BalanceDue > 0 ? "collect" : "",
-                    summary.BalanceDue);
+                string couponNote = remainingCouponDiscount > 0 && !string.IsNullOrWhiteSpace(currentCouponCode)
+                    ? "  Coupon " + currentCouponCode + " (-₹" + remainingCouponDiscount.ToString("0.00") + ") bill pe rehta hai."
+                    : "";
+                SetMoneyAction(
+                    "Na dena hai, na lena hai",
+                    "Wapas ₹ " + summary.ReturnValue.ToString("0.00")
+                        + " aur naye ₹ " + summary.NewItemsValue.ToString("0.00")
+                        + " barabar hain." + couponNote,
+                    Slate,
+                    Color.FromArgb(100, 116, 139));
+                processButtonColor = SuccessGreen;
+                SetProcessButtonText("Process Exchange");
+                UpdateSettlementPaymentUi("", 0);
+            }
+
+            if (rewardApplied && rewardDiscountPercent > 0)
+            {
+                lblCalcHint.Text = (lblCalcHint.Text ?? "").TrimEnd()
+                    + "  Reward " + rewardDiscountPercent.ToString("0.##") + "% naye items par.";
             }
 
             RefreshProcessButtonState(summary);
         }
 
+        private void SetMoneyAction(string action, string hint, Color textColor, Color accent)
+        {
+            lblCalcBalance.Text = action;
+            lblCalcBalance.ForeColor = textColor;
+            lblCalcHint.Text = hint;
+            lblCalcHint.ForeColor = textColor;
+            calcAccent = accent;
+            lblCalcBalance.Parent?.Invalidate();
+            LayoutReturnFooterControls(lblCalcBalance.Parent);
+        }
+
+        private void SetProcessButtonText(string text)
+        {
+            btnProcess.Text = text;
+            int textWidth = TextRenderer.MeasureText(text, btnProcess.Font).Width + 28;
+            btnProcess.Width = Math.Max(160, Math.Min(214, textWidth));
+            if (btnProcess.Parent != null)
+            {
+                btnProcess.Left = Math.Max(0, (btnProcess.Parent.ClientSize.Width - btnProcess.Width) / 2);
+                btnProcess.Top = Math.Max(8, (btnProcess.Parent.ClientSize.Height - btnProcess.Height) / 2);
+            }
+        }
+
         /// <summary>
-        /// Exchange mall rule: new items &lt; return value → Process stays off.
+        /// Enabled only after at least one Return qty is entered.
+        /// Color is red when cash goes back to the customer, otherwise green.
         /// </summary>
         private void RefreshProcessButtonState(ExchangeSummary? summary = null)
         {
+            _ = summary;
+
             if (isProcessingReturn)
             {
                 SetProcessEnabled(false);
                 return;
             }
 
-            if (grid == null || !grid.Enabled || grid.Rows.Count == 0)
+            if (grid == null || !grid.Enabled || grid.Rows.Count == 0 || !grid.Columns.Contains("ReturnQty"))
             {
                 SetProcessEnabled(false);
                 return;
             }
 
-            summary ??= ReturnCalculations.CalculateExchange(
-                GetCurrentReturnValue(),
-                GetCurrentExchangeValue());
-
-            // New items present but cheaper than return → block process.
-            if (summary.NewItemsValue > 0 && summary.Shortfall > 0)
-            {
-                SetProcessEnabled(false);
-                return;
-            }
-
-            bool hasReturnableLeft = false;
+            bool hasReturnQty = false;
             foreach (DataGridViewRow row in grid.Rows)
             {
-                if (row.IsNewRow) continue;
-                int qty = Convert.ToInt32(row.Cells["qty"].Value);
-                int returned = 0;
-                if (grid.Columns.Contains("return_qty"))
-                    int.TryParse(row.Cells["return_qty"].Value?.ToString(), out returned);
-                if (qty - returned > 0)
+                if (row.IsNewRow)
+                    continue;
+                if (int.TryParse(row.Cells["ReturnQty"].Value?.ToString(), out int returnQty) && returnQty > 0)
                 {
-                    hasReturnableLeft = true;
+                    hasReturnQty = true;
                     break;
                 }
             }
 
-            SetProcessEnabled(hasReturnableLeft);
+            SetProcessEnabled(hasReturnQty);
         }
 
         private void UpdateSettlementPaymentUi(string settlementType, decimal amount)
@@ -984,17 +1734,15 @@ namespace BubbyPlanetShowroom
             if (!needPayment)
             {
                 lblPaymentMethod.Text = "Payment:";
+                cmbPaymentMethod.SelectedIndex = -1;
                 LayoutReturnFooterControls(cmbPaymentMethod.Parent);
                 return;
             }
 
             if (settlementType == "collect")
-                lblPaymentMethod.Text = "Collect via:";
+                lblPaymentMethod.Text = "Lena via:";
             else
-                lblPaymentMethod.Text = "Refund via:";
-
-            if (cmbPaymentMethod.SelectedIndex < 0)
-                cmbPaymentMethod.SelectedIndex = 0;
+                lblPaymentMethod.Text = "Dena via:";
 
             LayoutReturnFooterControls(cmbPaymentMethod.Parent);
         }
@@ -1004,29 +1752,41 @@ namespace BubbyPlanetShowroom
             if (calcPanel == null)
                 return;
 
-            int right = calcPanel.ClientSize.Width - 12;
+            int w = calcPanel.ClientSize.Width;
+            int right = w - 12;
             if (right < 140)
                 return;
 
-            lblCalcHint.MaximumSize = new Size(Math.Max(160, right - 240), 0);
-            lblCalcHint.Left = Math.Max(lblCalcNew.Right + 16, right - Math.Max(lblCalcHint.Width, 160));
-            lblCalcHint.Top = 8;
+            lblCalcBalance.MaximumSize = new Size(Math.Max(220, w - 300), 0);
+            lblCalcBalance.Left = 18;
+            lblCalcBalance.Top = 8;
 
-            cmbPaymentMethod.Width = 120;
-            cmbPaymentMethod.Left = right - cmbPaymentMethod.Width;
-            cmbPaymentMethod.Top = 58;
+            int contextTop = Math.Max(44, lblCalcBalance.Bottom + 2);
+            lblCalcReturn.Left = 18;
+            lblCalcReturn.Top = contextTop;
+            lblCalcNew.Left = lblCalcReturn.Right + 18;
+            lblCalcNew.Top = contextTop;
 
-            lblPaymentMethod.AutoSize = true;
-            lblPaymentMethod.Left = Math.Max(10, cmbPaymentMethod.Left - lblPaymentMethod.Width - 8);
-            lblPaymentMethod.Top = 62;
+            lblCalcHint.MaximumSize = new Size(Math.Max(180, w - 36), 0);
+            lblCalcHint.Left = 18;
+            lblCalcHint.Top = Math.Max(68, lblCalcReturn.Bottom + 4);
+
+            if (cmbPaymentMethod.Visible)
+            {
+                cmbPaymentMethod.Width = 120;
+                cmbPaymentMethod.Left = right - cmbPaymentMethod.Width;
+                cmbPaymentMethod.Top = 10;
+                lblPaymentMethod.AutoSize = true;
+                lblPaymentMethod.Left = Math.Max(lblCalcBalance.Right + 12, cmbPaymentMethod.Left - lblPaymentMethod.Width - 8);
+                lblPaymentMethod.Top = 14;
+            }
         }
 
         private string GetSelectedPaymentMethod()
         {
-            string method = cmbPaymentMethod?.Text?.Trim() ?? "";
-            if (string.IsNullOrWhiteSpace(method))
-                return "Cash";
-            return method;
+            if (cmbPaymentMethod == null || cmbPaymentMethod.SelectedIndex < 0)
+                return "";
+            return cmbPaymentMethod.Text?.Trim() ?? "";
         }
 
         private void TryAddExchangeItem()
@@ -1056,10 +1816,8 @@ namespace BubbyPlanetShowroom
                         i.item_code,
                         i.item_name,
                         i.selling_price,
-                        IFNULL(i.GST, 0) AS GST,
-                        IFNULL(s.quantity, 0) AS stock_qty
+                        IFNULL(i.GST, 0) AS GST
                     FROM inv_items_master i
-                    LEFT JOIN inv_stock s ON LOWER(TRIM(i.item_code)) = LOWER(TRIM(s.item_code))
                     WHERE LOWER(TRIM(i.item_code)) = LOWER(TRIM(@code))
                     LIMIT 1", con);
                 cmd.Parameters.AddWithValue("@code", code);
@@ -1076,29 +1834,37 @@ namespace BubbyPlanetShowroom
                 string itemName = reader["item_name"]?.ToString() ?? "";
                 decimal price = Convert.ToDecimal(reader["selling_price"]);
                 decimal gstPercent = Convert.ToDecimal(reader["GST"]);
-                int stockQty = Convert.ToInt32(reader["stock_qty"]);
                 reader.Close();
 
-                if (stockQty <= 0)
+                if (!TryGetShelfStock(con, itemCode, out int stockQty, out string stockError))
                 {
-                    MessageBox.Show("Stock not available for this item.");
+                    MessageBox.Show(stockError);
                     return;
                 }
 
-                // Same auto-discount path as Receipt (age/category/staff). No reward on exchange add.
+                if (stockQty <= 0)
+                {
+                    MessageBox.Show("Out of stock ❌");
+                    return;
+                }
+
+                // Same auto-discount path as Receipt (age/category/staff).
+                // Reward is checked after the row is on the grid, using the bill's mobile.
                 bool isStaff = AutoDiscountHelper.IsStaffMobile(con, currentCustomerPhone);
                 decimal autoDiscount = AutoDiscountHelper.GetAutoDiscountPercent(con, itemCode, isStaff);
+
+                int alreadyAdded = ExchangeQtyOfCode(itemCode, null);
+                if (alreadyAdded + 1 > stockQty)
+                {
+                    MessageBox.Show($"Stock: {stockQty}, Already Added: {alreadyAdded} ❌");
+                    return;
+                }
 
                 foreach (DataGridViewRow existing in dgvExchange.Rows)
                 {
                     if (string.Equals(existing.Cells["ItemCode"].Value?.ToString(), itemCode, StringComparison.OrdinalIgnoreCase))
                     {
                         int qty = Convert.ToInt32(existing.Cells["Qty"].Value);
-                        if (qty + 1 > stockQty)
-                        {
-                            MessageBox.Show("Stock limit reached.");
-                            return;
-                        }
                         existing.Cells["Qty"].Value = qty + 1;
 
                         if (!IsExchangeManualDiscountRow(existing))
@@ -1110,7 +1876,7 @@ namespace BubbyPlanetShowroom
                         }
 
                         RecalcExchangeRow(existing);
-                        RefreshExchangeCalculation();
+                        RefreshAllRefundCells();
                         txtExchangeCode.Clear();
                         txtExchangeCode.Focus();
                         return;
@@ -1136,7 +1902,7 @@ namespace BubbyPlanetShowroom
                     0,
                     0);
 
-                RefreshExchangeCalculation();
+                RefreshAllRefundCells();
                 txtExchangeCode.Clear();
                 txtExchangeCode.Focus();
             }
@@ -1159,7 +1925,7 @@ namespace BubbyPlanetShowroom
             if (dgvExchange.CurrentRow == null || dgvExchange.CurrentRow.IsNewRow)
                 return;
             dgvExchange.Rows.Remove(dgvExchange.CurrentRow);
-            RefreshExchangeCalculation();
+            RefreshAllRefundCells();
         }
 
         private void DgvExchange_CellEndEdit(object? sender, DataGridViewCellEventArgs e)
@@ -1170,30 +1936,132 @@ namespace BubbyPlanetShowroom
 
             if (colName == "Discount")
             {
-                // Manual sale discount lock — same idea as Receipt (no reward stacking here).
+                // Manual sale discount lock — same idea as Receipt. Reward does not stack on it.
                 if (!decimal.TryParse(row.Cells["Discount"].Value?.ToString(), out decimal disc) || disc < 0)
                     disc = 0;
                 disc = AutoDiscountHelper.ClampDiscount(disc);
                 row.Cells["DiscountManual"].Value = 1;
                 row.Cells["ManualDiscount"].Value = disc;
                 row.Cells["AutoDiscount"].Value = 0;
+                row.Cells["RewardDiscount"].Value = 0;
                 row.Cells["Discount"].Value = disc.ToString("0.##");
                 RecalcExchangeRow(row);
-                RefreshExchangeCalculation();
+                RefreshAllRefundCells();
                 return;
             }
 
             if (colName != "Qty")
                 return;
 
-            if (!int.TryParse(row.Cells["Qty"].Value?.ToString(), out int qty) || qty <= 0)
+            if (!int.TryParse(row.Cells["Qty"].Value?.ToString(), out int qty))
             {
+                MessageBox.Show("Invalid Quantity");
                 row.Cells["Qty"].Value = 1;
-                qty = 1;
+                RecalcExchangeRow(row);
+                RefreshAllRefundCells();
+                return;
+            }
+
+            if (qty <= 0)
+            {
+                dgvExchange.Rows.Remove(row);
+                RefreshAllRefundCells();
+                return;
+            }
+
+            string itemCode = row.Cells["ItemCode"].Value?.ToString() ?? "";
+            if (string.IsNullOrWhiteSpace(itemCode))
+            {
+                MessageBox.Show("Item code missing in this row. Please remove and add again.");
+                dgvExchange.Rows.Remove(row);
+                RefreshAllRefundCells();
+                return;
+            }
+
+            try
+            {
+                using MySqlConnection con = DB.GetConnection();
+                con.Open();
+                if (!TryGetShelfStock(con, itemCode, out int stockQty, out string stockError))
+                {
+                    MessageBox.Show(stockError);
+                    row.Cells["Qty"].Value = 1;
+                    RecalcExchangeRow(row);
+                    RefreshAllRefundCells();
+                    return;
+                }
+
+                int others = ExchangeQtyOfCode(itemCode, row);
+                int maxForRow = stockQty - others;
+                if (qty > maxForRow)
+                {
+                    MessageBox.Show(maxForRow > 0
+                        ? $"Only {maxForRow} items available ❌"
+                        : "Out of stock ❌");
+
+                    if (maxForRow <= 0)
+                    {
+                        dgvExchange.Rows.Remove(row);
+                        RefreshAllRefundCells();
+                        return;
+                    }
+
+                    qty = maxForRow;
+                    row.Cells["Qty"].Value = qty;
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Stock check failed ❌\n" + ex.Message);
+                row.Cells["Qty"].Value = 1;
             }
 
             RecalcExchangeRow(row);
-            RefreshExchangeCalculation();
+            RefreshAllRefundCells();
+        }
+
+        /// <summary>
+        /// Same stock read as Receipt: missing row is not zero stock.
+        /// </summary>
+        private static bool TryGetShelfStock(MySqlConnection con, string itemCode, out int stockQty, out string error)
+        {
+            stockQty = 0;
+            error = "";
+            using MySqlCommand cmd = new MySqlCommand(@"
+                SELECT quantity
+                FROM inv_stock
+                WHERE LOWER(TRIM(item_code)) = LOWER(TRIM(@code))
+                LIMIT 1", con);
+            cmd.Parameters.AddWithValue("@code", itemCode);
+            object result = cmd.ExecuteScalar();
+            if (result == null || result == DBNull.Value)
+            {
+                error = "Item stock me exist nahi karta ❌";
+                return false;
+            }
+
+            if (!int.TryParse(result.ToString(), out stockQty))
+            {
+                error = "Invalid stock quantity found ❌";
+                return false;
+            }
+
+            return true;
+        }
+
+        private int ExchangeQtyOfCode(string itemCode, DataGridViewRow? except)
+        {
+            int total = 0;
+            foreach (DataGridViewRow row in dgvExchange.Rows)
+            {
+                if (row.IsNewRow || row == except)
+                    continue;
+                if (!string.Equals(row.Cells["ItemCode"].Value?.ToString(), itemCode, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (int.TryParse(row.Cells["Qty"].Value?.ToString(), out int qty) && qty > 0)
+                    total += qty;
+            }
+            return total;
         }
 
         private void RecalcExchangeRow(DataGridViewRow row)
@@ -1203,11 +2071,18 @@ namespace BubbyPlanetShowroom
             int.TryParse(row.Cells["Qty"].Value?.ToString(), out int qty);
             if (qty <= 0) qty = 1;
 
-            decimal discount = 0;
+            decimal discount;
             if (IsExchangeManualDiscountRow(row))
+            {
                 decimal.TryParse(row.Cells["ManualDiscount"].Value?.ToString(), out discount);
-            else if (!decimal.TryParse(row.Cells["Discount"].Value?.ToString(), out discount))
-                decimal.TryParse(row.Cells["AutoDiscount"].Value?.ToString(), out discount);
+                row.Cells["RewardDiscount"].Value = 0;
+            }
+            else
+            {
+                decimal.TryParse(row.Cells["AutoDiscount"].Value?.ToString(), out decimal auto);
+                decimal.TryParse(row.Cells["RewardDiscount"].Value?.ToString(), out decimal reward);
+                discount = auto + reward;
+            }
 
             discount = AutoDiscountHelper.ClampDiscount(discount);
             row.Cells["Discount"].Value = discount.ToString("0.##");
@@ -1226,7 +2101,7 @@ namespace BubbyPlanetShowroom
         {
             dgvExchange.Rows.Clear();
             txtExchangeCode.Clear();
-            RefreshExchangeCalculation();
+            RefreshAllRefundCells();
         }
 
         private void BindOrderItemsGrid(DataTable dt)
@@ -1257,6 +2132,8 @@ namespace BubbyPlanetShowroom
                     grid.Columns["gross_amount"].Visible = false;
                 if (grid.Columns.Contains("discount_amount"))
                     grid.Columns["discount_amount"].Visible = false;
+                if (grid.Columns.Contains("coupon_share"))
+                    grid.Columns["coupon_share"].Visible = false;
                 if (grid.Columns.Contains("taxable_amount"))
                     grid.Columns["taxable_amount"].Visible = false;
 
@@ -1549,7 +2426,7 @@ namespace BubbyPlanetShowroom
                 decimal refund = CalculateLineRefund(qty, returned, total, returnQty);
                 row.Cells["Refund"].Value = refund.ToString("0.00");
 
-                CalculateTotalRefund();
+                RefreshAllRefundCells();
             }
         }
 
@@ -1629,30 +2506,25 @@ namespace BubbyPlanetShowroom
             decimal exchangeValue = GetCurrentExchangeValue();
             ExchangeSummary exchangeSummary = ReturnCalculations.CalculateExchange(returnValue, exchangeValue);
 
-            if (isExchange && (exchangeSummary.Shortfall > 0 || !exchangeSummary.MeetsEqualOrMoreRule))
-            {
-                MessageBox.Show(
-                    "Return process nahi hoga.\n\n" +
-                    "Naye items ki value return value se kam hai.\n" +
-                    "New items ≥ return value hona zaroori hai.\n\n" +
-                    "Return: ₹ " + exchangeSummary.ReturnValue.ToString("0.00") + "\n" +
-                    "New items: ₹ " + exchangeSummary.NewItemsValue.ToString("0.00") + "\n" +
-                    "Short by: ₹ " + exchangeSummary.Shortfall.ToString("0.00"));
-                RefreshProcessButtonState(exchangeSummary);
-                return;
-            }
-
             string settlementType = "";
             decimal settlementAmount = 0;
+            decimal checkpointRefund = 0;
             if (isExchange && exchangeSummary.BalanceDue > 0)
             {
                 settlementType = "collect";
                 settlementAmount = exchangeSummary.BalanceDue;
             }
+            else if (isExchange && exchangeSummary.Shortfall > 0)
+            {
+                settlementType = "refund";
+                settlementAmount = ExchangeRefundAmount(exchangeSummary);
+                checkpointRefund = settlementAmount;
+            }
             else if (!isExchange && exchangeSummary.ReturnValue > 0)
             {
                 settlementType = "refund";
                 settlementAmount = exchangeSummary.ReturnValue;
+                checkpointRefund = exchangeSummary.ReturnValue;
             }
 
             string paymentMethod = GetSelectedPaymentMethod();
@@ -1678,7 +2550,7 @@ namespace BubbyPlanetShowroom
                 isExchange,
                 returnValue,
                 exchangeValue,
-                0,
+                checkpointRefund,
                 exchangeSummary.BalanceDue,
                 paymentMethod,
                 settlementType,
@@ -1696,6 +2568,8 @@ namespace BubbyPlanetShowroom
             pendingPaymentMethod = paymentMethod;
             pendingSettlementType = settlementType;
             pendingSettlementAmount = settlementAmount;
+            pendingCouponCode = "";
+            pendingCouponShare = 0;
 
             try
             {
@@ -1703,11 +2577,45 @@ namespace BubbyPlanetShowroom
                 {
                     con.Open();
                     EnsureOrderDetailExchangeColumn(con);
+                    EnsureOrderCouponColumns(con);
+                    DB.EnsureSpecialCustomerSchema(con);
                     using MySqlTransaction transaction = con.BeginTransaction();
                     try
                     {
                         decimal totalRefund = 0;
                         int orderId = parsedOrderId;
+                        decimal remainingCoupon = remainingCouponDiscount;
+                        decimal remainingItemsNet = 0;
+                        decimal grandBefore = 0;
+                        bool orderHeaderLoaded = false;
+                        using (MySqlCommand couponCmd = new MySqlCommand(@"
+                            SELECT IFNULL(coupon_code,''), IFNULL(coupon_discount,0), IFNULL(coupon_allocated,0),
+                                   IFNULL(grand_total,0)
+                            FROM inv_orders
+                            WHERE id=@id
+                            FOR UPDATE", con, transaction))
+                        {
+                            couponCmd.Parameters.AddWithValue("@id", orderId);
+                            using MySqlDataReader couponReader = couponCmd.ExecuteReader();
+                            if (couponReader.Read())
+                            {
+                                currentCouponCode = CouponCalculations.NormalizeCode(couponReader.GetValue(0)?.ToString());
+                                remainingCoupon = CouponCalculations.ToAmount(couponReader.GetValue(1));
+                                couponAllocatedToLines = CouponCalculations.ToBool(couponReader.GetValue(2));
+                                grandBefore = CouponCalculations.ToAmount(couponReader.GetValue(3));
+                                orderHeaderLoaded = true;
+                            }
+                        }
+                        using (MySqlCommand itemsCmd = new MySqlCommand(@"
+                            SELECT IFNULL(SUM(net_amount),0)
+                            FROM inv_order_details
+                            WHERE order_id=@id", con, transaction))
+                        {
+                            itemsCmd.Parameters.AddWithValue("@id", orderId);
+                            remainingItemsNet = CouponCalculations.ToAmount(itemsCmd.ExecuteScalar());
+                        }
+
+                        var returnedLineNets = new List<decimal>();
 
                         foreach (DataGridViewRow row in grid.Rows)
                         {
@@ -1732,6 +2640,7 @@ namespace BubbyPlanetShowroom
                             string itemCode;
                             decimal sellingPrice = 0;
                             decimal discPercent = 0;
+                            decimal couponShare = 0;
                             string size = "";
 
                             using (MySqlCommand fetchCmd = new MySqlCommand(@"
@@ -1745,6 +2654,7 @@ namespace BubbyPlanetShowroom
                                     od.taxable_amount,
                                     od.gst_amount,
                                     od.net_amount,
+                                    IFNULL(od.coupon_share, 0) AS coupon_share,
                                     i.item_code,
                                     IFNULL(i.size, '') AS size
                                 FROM inv_order_details od
@@ -1762,6 +2672,7 @@ namespace BubbyPlanetShowroom
                                 gross = Convert.ToDecimal(detailReader["gross_amount"]);
                                 discountAmount = Convert.ToDecimal(detailReader["discount_amount"]);
                                 total = Convert.ToDecimal(detailReader["net_amount"]);
+                                couponShare = Convert.ToDecimal(detailReader["coupon_share"]);
                                 subtotalCurrent = Convert.ToDecimal(detailReader["taxable_amount"]);
                                 tax = Convert.ToDecimal(detailReader["gst_amount"]);
                                 itemCode = detailReader["item_code"]?.ToString() ?? "";
@@ -1793,6 +2704,11 @@ namespace BubbyPlanetShowroom
 
                             decimal refund = lineResult.Refund;
                             totalRefund += refund;
+                            decimal newCouponShare = CouponCalculations.RemainingCouponShare(
+                                couponShare,
+                                currentRemaining,
+                                returnNow,
+                                lineResult.NewRemainingQty);
 
                             using MySqlCommand cmd = new MySqlCommand(@"
                                 UPDATE inv_order_details
@@ -1802,7 +2718,8 @@ namespace BubbyPlanetShowroom
                                     discount_amount = @disc,
                                     taxable_amount = @sub,
                                     gst_amount = @tax,
-                                    net_amount = @total
+                                    net_amount = @total,
+                                    coupon_share = @share
                                 WHERE id = @id", con, transaction);
                             cmd.Parameters.AddWithValue("@rqty", lineResult.NewReturnQty);
                             cmd.Parameters.AddWithValue("@gross", lineResult.NewGrossAmount);
@@ -1810,6 +2727,7 @@ namespace BubbyPlanetShowroom
                             cmd.Parameters.AddWithValue("@sub", lineResult.NewTaxableAmount);
                             cmd.Parameters.AddWithValue("@tax", lineResult.NewGstAmount);
                             cmd.Parameters.AddWithValue("@total", lineResult.NewNetAmount);
+                            cmd.Parameters.AddWithValue("@share", newCouponShare);
                             cmd.Parameters.AddWithValue("@id", detailId);
                             cmd.ExecuteNonQuery();
 
@@ -1837,6 +2755,34 @@ namespace BubbyPlanetShowroom
                                 Gst = Round2(tax - lineResult.NewGstAmount),
                                 Net = refund
                             });
+                            returnedLineNets.Add(refund);
+                        }
+
+                        pendingCouponCode = currentCouponCode;
+                        if (couponAllocatedToLines && !isExchange)
+                        {
+                            decimal couponBefore = remainingCoupon;
+                            remainingCoupon = SumCouponShares(con, transaction, orderId);
+                            pendingCouponShare = Round2(Math.Max(0, couponBefore - remainingCoupon));
+                        }
+                        else
+                        {
+                            decimal[] couponShares = ReturnCalculations.AllocateCouponShares(
+                                remainingCoupon,
+                                remainingItemsNet,
+                                returnedLineNets.ToArray());
+                            decimal couponReturned = 0;
+                            if (!isExchange)
+                            {
+                                for (int i = 0; i < pendingPrintLines.Count && i < couponShares.Length; i++)
+                                    couponReturned += couponShares[i];
+                                couponReturned = Round2(couponReturned);
+                                totalRefund = Round2(totalRefund - couponReturned);
+                                if (totalRefund < 0)
+                                    totalRefund = 0;
+                                remainingCoupon = ReturnCalculations.RemainingCouponAfterReturn(remainingCoupon, couponReturned);
+                                pendingCouponShare = couponReturned;
+                            }
                         }
 
                         if (isExchange)
@@ -1939,6 +2885,12 @@ namespace BubbyPlanetShowroom
                             }
                         }
 
+                        if (couponAllocatedToLines && isExchange)
+                        {
+                            ReallocateBillCoupon(con, transaction, orderId, remainingCoupon);
+                            remainingCoupon = SumCouponShares(con, transaction, orderId);
+                        }
+
                         decimal subtotal = 0, taxTotal = 0, grandTotal = 0, totalDiscount = 0;
                         using (MySqlCommand cmd2 = new MySqlCommand(@"
                             SELECT
@@ -1967,16 +2919,47 @@ namespace BubbyPlanetShowroom
                                 total_discount = @disc,
                                 total_tax = @tax,
                                 grand_total = @gt,
+                                coupon_discount = @couponDisc,
                                 date_updated = NOW()
                             WHERE id = @id", con, transaction);
+                        if (!couponAllocatedToLines)
+                            remainingCoupon = ReturnCalculations.CouponOnRemainingBill(remainingCoupon, grandTotal);
+                        if (isExchange)
+                            pendingCouponShare = remainingCoupon;
+                        decimal headerDiscount = couponAllocatedToLines
+                            ? Round2(totalDiscount)
+                            : Round2(totalDiscount + remainingCoupon);
+                        decimal headerGrand = couponAllocatedToLines
+                            ? Round2(Math.Max(0, grandTotal))
+                            : Round2(Math.Max(0, grandTotal - remainingCoupon));
                         cmd3.Parameters.AddWithValue("@sub", Round2(subtotal));
-                        cmd3.Parameters.AddWithValue("@disc", Round2(totalDiscount));
+                        cmd3.Parameters.AddWithValue("@disc", headerDiscount);
                         cmd3.Parameters.AddWithValue("@tax", Round2(taxTotal));
-                        cmd3.Parameters.AddWithValue("@gt", Round2(grandTotal));
+                        cmd3.Parameters.AddWithValue("@gt", headerGrand);
+                        cmd3.Parameters.AddWithValue("@couponDisc", Round2(remainingCoupon));
                         cmd3.Parameters.AddWithValue("@id", orderId);
                         cmd3.ExecuteNonQuery();
 
-                        // Return + exchange must NOT change reward_last_order_id.
+                        if (isExchange && rewardApplied && HasNormalExchangeItem() && rewardCutoffOrderId > 0)
+                        {
+                            decimal eligibleNow = EligibleRewardAtSave(
+                                con, transaction, orderId, grandBefore, headerGrand);
+                            bool spent = TryGetRewardRule(con, transaction, eligibleNow, out _, out decimal slabMinimum)
+                                && eligibleNow >= slabMinimum;
+                            if (spent)
+                            {
+                                decimal beforeReward = ExchangeValueBeforeReward();
+                                decimal paid = GetCurrentExchangeValue();
+                                decimal rewardRupees = Round2(beforeReward - paid);
+                                decimal levelRemaining = ReturnCalculations.RewardLevelAfterRedeem(
+                                    eligibleNow, slabMinimum, rewardRupees);
+                                SaveExchangeRewardCutoff(con, transaction, orderId, levelRemaining);
+                            }
+                            else if (orderHeaderLoaded)
+                                ApplyOutOfWindowReturnToReward(con, transaction, orderId, grandBefore, headerGrand);
+                        }
+                        else if (orderHeaderLoaded)
+                            ApplyOutOfWindowReturnToReward(con, transaction, orderId, grandBefore, headerGrand);
 
                         if (settlementAmount > 0 &&
                             (settlementType == "collect" || settlementType == "refund"))
@@ -1995,7 +2978,12 @@ namespace BubbyPlanetShowroom
                         }
 
                         // Persist print payload BEFORE commit (crash-safe resume).
-                        if (isExchange)
+                        if (isExchange && exchangeSummary.Shortfall > 0)
+                        {
+                            pendingTotalRefund = settlementAmount;
+                            pendingBalanceDue = 0;
+                        }
+                        else if (isExchange)
                         {
                             pendingTotalRefund = 0;
                             pendingBalanceDue = exchangeSummary.BalanceDue;
@@ -2026,20 +3014,33 @@ namespace BubbyPlanetShowroom
 
                         if (isExchange)
                         {
-                            string payLine = exchangeSummary.BalanceDue > 0
-                                ? "\nCollect (" + paymentMethod + "): ₹ " + exchangeSummary.BalanceDue.ToString("0.00")
-                                : "\nEven exchange — no money.";
-                            if (exchangeSummary.BalanceDue > 0 &&
-                                paymentMethod.Equals("Cash", StringComparison.OrdinalIgnoreCase))
+                            string payLine;
+                            if (exchangeSummary.Shortfall > 0)
                             {
-                                payLine += "\n(Counter cash badhega)";
+                                payLine = "\nRefund (" + paymentMethod + "): ₹ " + settlementAmount.ToString("0.00");
+                                if (paymentMethod.Equals("Cash", StringComparison.OrdinalIgnoreCase))
+                                    payLine += "\n(Counter cash kam hoga)";
+                            }
+                            else if (exchangeSummary.BalanceDue > 0)
+                            {
+                                payLine = "\nCollect (" + paymentMethod + "): ₹ " + exchangeSummary.BalanceDue.ToString("0.00");
+                                if (paymentMethod.Equals("Cash", StringComparison.OrdinalIgnoreCase))
+                                    payLine += "\n(Counter cash badhega)";
+                            }
+                            else
+                            {
+                                payLine = "\nEven exchange — no money.";
                             }
 
+                            string rewardLine = rewardApplied && rewardDiscountPercent > 0
+                                ? "\nReward: " + rewardDiscountPercent.ToString("0.##") + "% on new items"
+                                : "";
                             MessageBox.Show(
                                 "Exchange Completed on Same Bill\n\n" +
                                 "Order ID: " + orderId + "\n" +
                                 "Return value: ₹ " + exchangeSummary.ReturnValue.ToString("0.00") + "\n" +
                                 "New items: ₹ " + exchangeSummary.NewItemsValue.ToString("0.00") +
+                                rewardLine +
                                 payLine);
                         }
                         else
@@ -2070,7 +3071,7 @@ namespace BubbyPlanetShowroom
                         isExchange,
                         returnValue,
                         exchangeValue,
-                        0,
+                        checkpointRefund,
                         exchangeSummary.BalanceDue,
                         paymentMethod,
                         settlementType,
@@ -2108,7 +3109,7 @@ namespace BubbyPlanetShowroom
                 }
                 else
                 {
-                    printDoc.Print();
+                    PrinterRouting.PrintReceiptOrReturn(printDoc);
                     PendingReturnStore.Clear();
                 }
             }
@@ -2165,7 +3166,9 @@ namespace BubbyPlanetShowroom
                 ExchangeValue = exchangeValue,
                 PaymentMethod = string.IsNullOrWhiteSpace(paymentMethod) ? "Cash" : paymentMethod.Trim(),
                 SettlementType = settlementType ?? "",
-                SettlementAmount = Round2(settlementAmount)
+                SettlementAmount = Round2(settlementAmount),
+                CouponCode = string.IsNullOrWhiteSpace(pendingCouponCode) ? currentCouponCode : pendingCouponCode,
+                CouponShare = pendingCouponShare
             };
 
             if (grid.Columns.Contains("id") && grid.Columns.Contains("ReturnQty"))
@@ -2275,6 +3278,8 @@ namespace BubbyPlanetShowroom
             pendingPaymentMethod = string.IsNullOrWhiteSpace(pending.PaymentMethod) ? "Cash" : pending.PaymentMethod;
             pendingSettlementType = pending.SettlementType ?? "";
             pendingSettlementAmount = pending.SettlementAmount;
+            pendingCouponCode = pending.CouponCode ?? "";
+            pendingCouponShare = pending.CouponShare;
             currentCustomerName = pending.CustomerName ?? "";
             currentCustomerPhone = pending.CustomerPhone ?? "";
             currentOrderDate = pending.OrderDate;
@@ -2342,7 +3347,7 @@ namespace BubbyPlanetShowroom
                     return;
                 }
 
-                printDoc.Print();
+                PrinterRouting.PrintReceiptOrReturn(printDoc);
                 PendingReturnStore.Clear();
                 MessageBox.Show(
                     pending.IsExchange
@@ -2582,22 +3587,44 @@ namespace BubbyPlanetShowroom
             g.DrawString(new string('-', 48), normalFont, Brushes.Black, 5, y);
             y += 15;
 
+            string[] couponLines = ReceiptCalculations.ReturnCouponLines(
+                pendingCouponCode,
+                pendingCouponShare,
+                pendingIsExchange);
+            if (couponLines.Length > 0)
+            {
+                g.DrawString(couponLines[0], boldFont, Brushes.Black, 5, y);
+                y += 15;
+                g.DrawString(couponLines[1], boldFont, Brushes.Black, 5, y);
+                y += 18;
+            }
+
             if (pendingIsExchange)
             {
                 g.DrawString("RETURN VALUE: " + netTotalReturned.ToString("0.00"), totalFont, Brushes.Black, 5, y);
                 y += 18;
                 g.DrawString("NEW ITEMS: " + netTotalNew.ToString("0.00"), totalFont, Brushes.Black, 5, y);
                 y += 18;
-                g.DrawString("BALANCE DUE: " + pendingBalanceDue.ToString("0.00"), totalFont, Brushes.Black, 5, y);
-                y += 18;
-                if (pendingBalanceDue > 0)
+                if (pendingTotalRefund > 0)
                 {
-                    g.DrawString("Payment: " + pendingPaymentMethod, boldFont, Brushes.Black, 5, y);
+                    g.DrawString("REFUND: " + pendingTotalRefund.ToString("0.00"), totalFont, Brushes.Black, 5, y);
+                    y += 18;
+                    g.DrawString("Refund via: " + pendingPaymentMethod, boldFont, Brushes.Black, 5, y);
                     y += 22;
                 }
                 else
                 {
-                    y += 4;
+                    g.DrawString("BALANCE DUE: " + pendingBalanceDue.ToString("0.00"), totalFont, Brushes.Black, 5, y);
+                    y += 18;
+                    if (pendingBalanceDue > 0)
+                    {
+                        g.DrawString("Payment: " + pendingPaymentMethod, boldFont, Brushes.Black, 5, y);
+                        y += 22;
+                    }
+                    else
+                    {
+                        y += 4;
+                    }
                 }
             }
             else
@@ -2658,6 +3685,28 @@ namespace BubbyPlanetShowroom
             g.DrawString("10. A sale item can be returned only against", policyFont, Brushes.Black, 5, y);
             y += 10;
             g.DrawString("    items from that same sale.", policyFont, Brushes.Black, 5, y);
+            y += 11;
+            g.DrawString("11. If a sale item is returned, you can buy", policyFont, Brushes.Black, 5, y);
+            y += 10;
+            g.DrawString("    only a sale item.", policyFont, Brushes.Black, 5, y);
+            y += 11;
+            g.DrawString("12. Reward applies only with a 10-digit mobile.", policyFont, Brushes.Black, 5, y);
+            y += 10;
+            g.DrawString("    It uses purchases after the last reward plus this bill.", policyFont, Brushes.Black, 5, y);
+            y += 10;
+            g.DrawString("    A return is subtracted from that total.", policyFont, Brushes.Black, 5, y);
+            y += 10;
+            g.DrawString("    Reward and a coupon are not applied on a sale item.", policyFont, Brushes.Black, 5, y);
+            y += 10;
+            g.DrawString("    A typed sale discount stays fixed.", policyFont, Brushes.Black, 5, y);
+            y += 11;
+            g.DrawString("13. The coupon amount splits equally on each item,", policyFont, Brushes.Black, 5, y);
+            y += 10;
+            g.DrawString("    then by quantity. On return or exchange, the", policyFont, Brushes.Black, 5, y);
+            y += 10;
+            g.DrawString("    same coupon splits again on items kept and", policyFont, Brushes.Black, 5, y);
+            y += 10;
+            g.DrawString("    new items. A code with no amount still prints.", policyFont, Brushes.Black, 5, y);
             y += 16;
 
             if (int.TryParse(txtOrderId.Text.Trim(), out int orderIdForBarcode) && orderIdForBarcode > 0)
@@ -2682,6 +3731,8 @@ namespace BubbyPlanetShowroom
             string thankYou = "Thank you for shopping with us";
             SizeF thankSize = g.MeasureString(thankYou, normalFont);
             g.DrawString(thankYou, normalFont, Brushes.Black, (pageWidth - thankSize.Width) / 2, y);
+            y += thankSize.Height + 4;
+            ReceiptCalculations.DrawInstagramFollow(g, pageWidth, y, normalFont);
 
             e.HasMorePages = false;
         }
@@ -2764,6 +3815,14 @@ namespace BubbyPlanetShowroom
 
         private void TxtOrderId_TextChanged(object sender, EventArgs e)
         {
+            // Putting the page back on screen recreates the textbox handle and
+            // raises TextChanged with the same order id. That must not clear
+            // return qty, exchange items, or the loaded bill.
+            string current = txtOrderId.Text ?? "";
+            if (string.Equals(current, orderIdSnapshot, StringComparison.Ordinal))
+                return;
+
+            orderIdSnapshot = current;
             ResetReturnForm();
         }
 
@@ -2771,7 +3830,19 @@ namespace BubbyPlanetShowroom
         {
             currentCustomerName = "";
             currentCustomerPhone = "";
+            currentCustomerId = 0;
+            currentOrderId = 0;
+            rewardApplied = false;
+            rewardDiscountPercent = 0;
+            rewardCutoffOrderId = 0;
+            rewardOfferKey = "";
+            rewardCheckFailed = false;
             currentOrderDate = DateTime.Now;
+            currentCouponCode = "";
+            remainingCouponDiscount = 0;
+            couponAllocatedToLines = false;
+            pendingCouponCode = "";
+            pendingCouponShare = 0;
             lblCustomer.Text = "Customer: —";
             lblPhone.Text = "Phone: —";
             lblDate.Text = "Date: —";
@@ -2798,8 +3869,7 @@ namespace BubbyPlanetShowroom
             pendingSettlementType = "";
             pendingSettlementAmount = 0;
 
-            if (cmbPaymentMethod.Items.Count > 0)
-                cmbPaymentMethod.SelectedIndex = 0;
+            cmbPaymentMethod.SelectedIndex = -1;
             UpdateSettlementPaymentUi("", 0);
         }
 
@@ -2808,33 +3878,128 @@ namespace BubbyPlanetShowroom
             // Receipt-style: ~110px per item block + header/footer/policy/barcode
             int itemCount = pendingPrintLines.Count + pendingExchangePrintLines.Count;
             if (itemCount <= 0) itemCount = 1;
-            int baseHeight = 545;
+            int baseHeight = 670 + ReceiptCalculations.InstagramFooterHeight;
             int perItem = 110;
-            return baseHeight + (itemCount * perItem);
+            int extraCoupon = pendingCouponShare > 0 ? 40 : 0;
+            return baseHeight + extraCoupon + (itemCount * perItem);
+        }
+
+        private void EnsureOrderCouponColumns(MySqlConnection con)
+        {
+            DB.EnsureOrderCouponColumns(con);
+        }
+
+        private static decimal SumCouponShares(MySqlConnection con, MySqlTransaction transaction, int orderId)
+        {
+            using MySqlCommand cmd = new MySqlCommand(
+                "SELECT IFNULL(SUM(coupon_share),0) FROM inv_order_details WHERE order_id=@id",
+                con,
+                transaction);
+            cmd.Parameters.AddWithValue("@id", orderId);
+            return CouponCalculations.ToAmount(cmd.ExecuteScalar());
+        }
+
+        private void ReallocateBillCoupon(
+            MySqlConnection con,
+            MySqlTransaction transaction,
+            int orderId,
+            decimal couponAmount)
+        {
+            var lines = new List<(int Id, int RemainingQty, decimal Discount, decimal Taxable, decimal Gst, decimal Net, decimal Share)>();
+            using (MySqlCommand cmd = new MySqlCommand(@"
+                SELECT
+                    id,
+                    GREATEST(IFNULL(qty,0) - IFNULL(return_qty,0), 0),
+                    IFNULL(discount_amount,0),
+                    IFNULL(taxable_amount,0),
+                    IFNULL(gst_amount,0),
+                    IFNULL(net_amount,0),
+                    IFNULL(coupon_share,0)
+                FROM inv_order_details
+                WHERE order_id=@id
+                ORDER BY id", con, transaction))
+            {
+                cmd.Parameters.AddWithValue("@id", orderId);
+                using MySqlDataReader reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    lines.Add((
+                        Convert.ToInt32(reader.GetValue(0)),
+                        Convert.ToInt32(reader.GetValue(1)),
+                        Convert.ToDecimal(reader.GetValue(2)),
+                        Convert.ToDecimal(reader.GetValue(3)),
+                        Convert.ToDecimal(reader.GetValue(4)),
+                        Convert.ToDecimal(reader.GetValue(5)),
+                        Convert.ToDecimal(reader.GetValue(6))));
+                }
+            }
+
+            int[] quantities = new int[lines.Count];
+            decimal[] baseNets = new decimal[lines.Count];
+            for (int i = 0; i < lines.Count; i++)
+            {
+                quantities[i] = lines[i].RemainingQty;
+                decimal baseNet = Round2(lines[i].Net + lines[i].Share);
+                baseNets[i] = lines[i].RemainingQty > 0 ? baseNet : 0m;
+            }
+
+            decimal[] shares = CouponCalculations.AllocateEvenByItem(couponAmount, quantities, baseNets);
+            for (int i = 0; i < lines.Count; i++)
+            {
+                var line = lines[i];
+                decimal baseDiscount = Round2(line.Discount - line.Share);
+                if (baseDiscount < 0m)
+                    baseDiscount = 0m;
+
+                CouponCalculations.CouponAdjustedLine adjusted = line.RemainingQty <= 0
+                    ? default
+                    : CouponCalculations.AddCouponToLine(
+                        baseDiscount,
+                        line.Taxable,
+                        line.Gst,
+                        baseNets[i],
+                        shares[i]);
+
+                using MySqlCommand update = new MySqlCommand(@"
+                    UPDATE inv_order_details
+                    SET discount_amount=@disc,
+                        taxable_amount=@taxable,
+                        gst_amount=@gst,
+                        net_amount=@net,
+                        coupon_share=@share
+                    WHERE id=@id", con, transaction);
+                update.Parameters.AddWithValue("@disc", adjusted.DiscountAmount);
+                update.Parameters.AddWithValue("@taxable", adjusted.TaxableAmount);
+                update.Parameters.AddWithValue("@gst", adjusted.GstAmount);
+                update.Parameters.AddWithValue("@net", adjusted.NetAmount);
+                update.Parameters.AddWithValue("@share", adjusted.CouponShare);
+                update.Parameters.AddWithValue("@id", line.Id);
+                update.ExecuteNonQuery();
+            }
         }
 
         private bool IsReturnAllowedWithin7Days(DateTime orderDate)
-        {
-            double elapsedDays = (DateTime.Now.Date - orderDate.Date).TotalDays;
-            return elapsedDays < 8;
-        }
+            => SpecialCustomerRules.IsWithinReturnWindow(orderDate, DateTime.Now);
 
         private bool IsReturnAllowedForOrder(int orderId)
         {
             using (MySqlConnection con = DB.GetConnection())
             {
                 con.Open();
-                MySqlCommand cmd = new MySqlCommand("SELECT date_added FROM inv_orders WHERE id=@id LIMIT 1", con);
+                DB.EnsureSpecialCustomerSchema(con);
+                MySqlCommand cmd = new MySqlCommand(
+                    @"SELECT date_added, IFNULL(special_return_open,0) AS special_return_open
+                      FROM inv_orders WHERE id=@id LIMIT 1", con);
                 cmd.Parameters.AddWithValue("@id", orderId);
-                object result = cmd.ExecuteScalar();
-
-                if (result == null || result == DBNull.Value)
+                using MySqlDataReader reader = cmd.ExecuteReader();
+                if (!reader.Read())
                     return false;
 
-                if (!DateTime.TryParse(result.ToString(), out DateTime orderDate))
+                if (!DateTime.TryParse(reader["date_added"]?.ToString(), out DateTime orderDate))
                     return false;
 
-                return IsReturnAllowedWithin7Days(orderDate);
+                bool specialOpen = CouponCalculations.ToBool(reader["special_return_open"]);
+                return SpecialCustomerRules.CanProcessReturn(orderDate, DateTime.Now, specialOpen);
             }
         }
 

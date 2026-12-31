@@ -17,6 +17,8 @@ namespace BubbyPlanetShowroom
         /// Refund for returning <paramref name="returnQty"/> units when
         /// <paramref name="netAmount"/> is the amount still left on the line
         /// for <c>qty - returned</c> remaining units.
+        /// That leftover was the bill's own split across those quantities,
+        /// so the refund is the same share and is not priced again.
         /// </summary>
         public static decimal CalculateLineRefund(int qty, int returned, decimal netAmount, int returnQty)
         {
@@ -31,6 +33,63 @@ namespace BubbyPlanetShowroom
                 return 0;
 
             return Round2(netAmount / remaining * returnQty);
+        }
+
+        /// <summary>
+        /// Price of the pieces already returned. While some units remain,
+        /// the leftover net is split by quantity. A fully returned line
+        /// has its amounts zeroed, so the value is rebuilt from price and discount.
+        /// </summary>
+        public static decimal ReturnedPiecesValue(
+            decimal sellingPrice,
+            decimal gstPercent,
+            decimal discountPercent,
+            int qty,
+            int returnedQty,
+            decimal remainingNet)
+        {
+            if (returnedQty <= 0 || qty <= 0)
+                return 0;
+
+            if (returnedQty > qty)
+                returnedQty = qty;
+
+            int remaining = qty - returnedQty;
+            if (remaining > 0)
+                return Round2(remainingNet / remaining * returnedQty);
+
+            CalculateLineAmounts(
+                sellingPrice,
+                gstPercent,
+                discountPercent,
+                returnedQty,
+                out _,
+                out _,
+                out _,
+                out decimal net);
+            return net;
+        }
+
+        /// <summary>
+        /// Price of the item taken in exchange. Leftover net plus any
+        /// part of that same line that was returned later.
+        /// </summary>
+        public static decimal ExchangeTakenValue(
+            decimal sellingPrice,
+            decimal gstPercent,
+            decimal discountPercent,
+            int qty,
+            int returnedQty,
+            decimal remainingNet)
+        {
+            if (qty <= 0)
+                return 0;
+
+            decimal returnedPart = ReturnedPiecesValue(
+                sellingPrice, gstPercent, discountPercent, qty, returnedQty, remainingNet);
+            if (remainingNet < 0)
+                remainingNet = 0;
+            return Round2(remainingNet + returnedPart);
         }
 
         public static bool CanReturn(int qty, int returnedAlready, int returnNow)
@@ -130,6 +189,86 @@ namespace BubbyPlanetShowroom
         /// Mall exchange rule: new items must be equal or higher than return value.
         /// Balance due is what customer pays (new - return). Cash refund is 0 on exchange.
         /// </summary>
+        public static decimal RefundAfterCoupon(decimal lineRefund, decimal couponShare)
+        {
+            decimal refund = Round2(lineRefund) - Round2(Math.Max(0, couponShare));
+            return refund < 0 ? 0 : refund;
+        }
+
+        /// <summary>
+        /// Splits remaining bill-level coupon across the line nets being
+        /// returned now. Full remaining-bill return takes the leftover coupon
+        /// so paisa does not stick on the order.
+        /// </summary>
+        public static decimal[] AllocateCouponShares(
+            decimal remainingCoupon,
+            decimal remainingItemsNet,
+            decimal[] returnedLineNets)
+        {
+            int count = returnedLineNets?.Length ?? 0;
+            decimal[] shares = new decimal[count];
+            if (count == 0 || remainingCoupon <= 0 || remainingItemsNet <= 0)
+                return shares;
+
+            decimal totalReturned = 0;
+            for (int i = 0; i < count; i++)
+                totalReturned += Math.Max(0, returnedLineNets[i]);
+            totalReturned = Round2(totalReturned);
+            if (totalReturned <= 0)
+                return shares;
+
+            bool returningAllRemaining = totalReturned >= remainingItemsNet - 0.009m;
+            decimal couponToAllocate = returningAllRemaining
+                ? remainingCoupon
+                : Round2(remainingCoupon * (totalReturned / remainingItemsNet));
+
+            if (couponToAllocate > remainingCoupon)
+                couponToAllocate = remainingCoupon;
+            if (couponToAllocate > totalReturned)
+                couponToAllocate = totalReturned;
+
+            decimal assigned = 0;
+            for (int i = 0; i < count; i++)
+            {
+                decimal lineNet = Math.Max(0, returnedLineNets[i]);
+                if (i == count - 1)
+                {
+                    decimal last = Round2(couponToAllocate - assigned);
+                    if (last < 0) last = 0;
+                    if (last > lineNet) last = lineNet;
+                    shares[i] = last;
+                    break;
+                }
+
+                decimal share = totalReturned <= 0
+                    ? 0
+                    : Round2(couponToAllocate * (lineNet / totalReturned));
+                if (share > lineNet)
+                    share = lineNet;
+                shares[i] = share;
+                assigned += share;
+            }
+
+            return shares;
+        }
+
+        public static decimal RemainingCouponAfterReturn(decimal remainingCoupon, decimal couponShareReturned)
+        {
+            decimal left = Round2(remainingCoupon) - Round2(Math.Max(0, couponShareReturned));
+            return left < 0 ? 0 : left;
+        }
+
+        /// <summary>
+        /// Exchange keeps the bill-level coupon on whatever is left
+        /// (remaining original items + new items). Never more than remaining nets.
+        /// </summary>
+        public static decimal CouponOnRemainingBill(decimal remainingCoupon, decimal remainingItemsNet)
+        {
+            remainingCoupon = Round2(Math.Max(0, remainingCoupon));
+            remainingItemsNet = Round2(Math.Max(0, remainingItemsNet));
+            return remainingCoupon > remainingItemsNet ? remainingItemsNet : remainingCoupon;
+        }
+
         public static ExchangeSummary CalculateExchange(decimal returnValue, decimal newItemsValue)
         {
             returnValue = Round2(Math.Max(0, returnValue));
@@ -172,6 +311,62 @@ namespace BubbyPlanetShowroom
                 ? net
                 : Round2((net * 100m) / (100m + gstPercent));
             gstAmount = Round2(net - taxable);
+        }
+
+        /// <summary>
+        /// Bills after the last reward, plus this bill before the reward percent,
+        /// minus the value being returned. Coupon is not part of it.
+        /// A negative previous purchase is a return already bigger than the open total,
+        /// so the next bill has to fill that hole before a new reward can open.
+        /// </summary>
+        public static decimal EligibleRewardPurchase(
+            decimal previousPurchase,
+            decimal currentBillBeforeReward,
+            decimal returnAmount = 0)
+        {
+            if (currentBillBeforeReward < 0) currentBillBeforeReward = 0;
+            if (returnAmount < 0) returnAmount = 0;
+            decimal total = Round2(previousPurchase + currentBillBeforeReward - returnAmount);
+            return total < 0 ? 0 : total;
+        }
+
+        /// <summary>
+        /// After a reward is redeemed, the slab that was used comes off the eligible
+        /// total. The reward discount itself is not left behind for the next level,
+        /// because that money was not paid.
+        /// </summary>
+        public static decimal RewardLevelAfterRedeem(
+            decimal eligible,
+            decimal slabMinimum,
+            decimal rewardDiscountRupees = 0)
+        {
+            if (eligible < 0) eligible = 0;
+            if (slabMinimum < 0) slabMinimum = 0;
+            if (rewardDiscountRupees < 0) rewardDiscountRupees = 0;
+            decimal left = Round2(eligible - slabMinimum - rewardDiscountRupees);
+            return left < 0 ? 0 : left;
+        }
+
+        /// <summary>
+        /// Reward balance saved for the next bill.
+        /// A return is removed once. New items are added once.
+        /// Redeeming spends one slab and does not keep the discount rupees.
+        /// The balance may stay negative so a large return is not forgotten.
+        /// </summary>
+        public static decimal StoredRewardBalance(
+            decimal openAmount,
+            decimal returned,
+            decimal newItems,
+            bool redeem,
+            decimal slabMinimum,
+            decimal rewardDiscountRupees = 0)
+        {
+            if (returned < 0) returned = 0;
+            if (newItems < 0) newItems = 0;
+            decimal raw = Round2(openAmount - returned + newItems);
+            if (!redeem || raw < slabMinimum)
+                return raw;
+            return RewardLevelAfterRedeem(raw, slabMinimum, rewardDiscountRupees);
         }
     }
 

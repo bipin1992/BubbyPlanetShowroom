@@ -107,6 +107,162 @@ CREATE TABLE IF NOT EXISTS inv_age_discount_rules
             EnsureColumnExists(conn, "inv_age_discount_rules", "sub_category", "VARCHAR(80) NULL");
             EnsureColumnExists(conn, "inv_age_discount_rules", "gender", "VARCHAR(40) NULL");
             EnsureColumnExists(conn, "inv_age_discount_rules", "staff_only", "TINYINT(1) NOT NULL DEFAULT 0");
+
+            EnsureCouponSchema(conn);
+        }
+
+        public static void EnsureCouponSchema(MySqlConnection conn)
+        {
+            string createCoupons = @"
+CREATE TABLE IF NOT EXISTS inv_coupons
+(
+    id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    coupon_code VARCHAR(40) NOT NULL,
+    title VARCHAR(120) NOT NULL,
+    valid_from DATE NOT NULL,
+    valid_to DATE NOT NULL,
+    min_purchase_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+    discount_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    date_added DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_inv_coupons_code (coupon_code)
+);";
+
+            using (var cmd = new MySqlCommand(createCoupons, conn))
+            {
+                cmd.ExecuteNonQuery();
+            }
+
+            EnsureColumnExists(conn, "inv_coupons", "min_purchase_amount", "DECIMAL(12,2) NOT NULL DEFAULT 0.00");
+            EnsureColumnExists(conn, "inv_coupons", "discount_amount", "DECIMAL(12,2) NOT NULL DEFAULT 0.00");
+            EnsureColumnExists(conn, "inv_coupons", "discount_type", "VARCHAR(10) NOT NULL DEFAULT 'fixed'");
+            EnsureColumnExists(conn, "inv_coupons", "discount_percent", "DECIMAL(6,2) NOT NULL DEFAULT 0.00");
+            EnsureColumnExists(conn, "inv_coupons", "uses_per_phone", "INT NOT NULL DEFAULT 1");
+            EnsureColumnExists(conn, "inv_coupons", "offer_message", "VARCHAR(1000) NULL");
+            EnsureColumnExists(conn, "inv_coupons", "for_special", "TINYINT(1) NOT NULL DEFAULT 0");
+
+            string createPhones = @"
+CREATE TABLE IF NOT EXISTS inv_coupon_phones
+(
+    id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    coupon_id INT NOT NULL,
+    phone VARCHAR(15) NOT NULL,
+    date_added DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_coupon_phone (coupon_id, phone),
+    KEY ix_coupon_phone_phone (phone)
+);";
+            using (var phones = new MySqlCommand(createPhones, conn))
+            {
+                phones.ExecuteNonQuery();
+            }
+
+            EnsureOneCouponPerPhone(conn);
+            EnsureColumnExists(conn, "inv_coupon_phones", "customer_id", "INT NULL");
+            EnsureColumnExists(conn, "inv_coupon_phones", "assign_note", "VARCHAR(80) NULL");
+            AttachCouponToFirstCustomer(conn);
+
+            string createSends = @"
+CREATE TABLE IF NOT EXISTS inv_coupon_sends
+(
+    id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    phone VARCHAR(15) NOT NULL,
+    customer_id INT NULL,
+    coupon_code VARCHAR(40) NOT NULL,
+    whatsapp_status VARCHAR(40) NOT NULL,
+    sms_status VARCHAR(40) NOT NULL,
+    sent_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY ix_coupon_send_phone (phone)
+);";
+            using (var sends = new MySqlCommand(createSends, conn))
+            {
+                sends.ExecuteNonQuery();
+            }
+
+            string createFilterReports = @"
+CREATE TABLE IF NOT EXISTS inv_coupon_filter_reports
+(
+    id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    filter_label VARCHAR(80) NOT NULL,
+    rank_from INT NOT NULL,
+    rank_to INT NOT NULL,
+    report_text MEDIUMTEXT NOT NULL,
+    sent_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY ix_filter_report_when (sent_at)
+);";
+            using (var reports = new MySqlCommand(createFilterReports, conn))
+            {
+                reports.ExecuteNonQuery();
+            }
+        }
+
+        static void AttachCouponToFirstCustomer(MySqlConnection conn)
+        {
+            using var cmd = new MySqlCommand(@"
+UPDATE inv_coupon_phones p
+INNER JOIN (
+    SELECT phone, id AS customer_id
+    FROM (
+        SELECT
+            TRIM(c.phone) AS phone,
+            c.id,
+            ROW_NUMBER() OVER (
+                PARTITION BY TRIM(c.phone)
+                ORDER BY IFNULL(s.total_purchase, 0) DESC, IFNULL(s.bill_count, 0) DESC, c.id
+            ) AS rn
+        FROM inv_customers c
+        LEFT JOIN (
+            SELECT
+                o.customer_id,
+                ROUND(IFNULL(SUM(GREATEST(0,
+                    IFNULL((SELECT SUM(IFNULL(x.net_amount, 0)) FROM inv_order_details x WHERE x.order_id = o.id), 0)
+                    - CASE WHEN IFNULL(o.coupon_allocated, 0) = 1 THEN 0 ELSE IFNULL(o.coupon_discount, 0) END
+                )), 0), 2) AS total_purchase,
+                COUNT(DISTINCT o.id) AS bill_count
+            FROM inv_orders o
+            GROUP BY o.customer_id
+        ) s ON s.customer_id = c.id
+        WHERE TRIM(IFNULL(c.phone, '')) <> ''
+    ) picked
+    WHERE rn = 1
+) best ON best.phone = TRIM(p.phone)
+SET p.customer_id = best.customer_id
+WHERE IFNULL(p.customer_id, 0) = 0", conn);
+            cmd.ExecuteNonQuery();
+        }
+
+        static void EnsureOneCouponPerPhone(MySqlConnection conn)
+        {
+            using (var exists = new MySqlCommand(@"
+SELECT COUNT(*)
+FROM information_schema.statistics
+WHERE table_schema = DATABASE()
+  AND table_name = 'inv_coupon_phones'
+  AND index_name = 'uq_one_coupon_per_phone'", conn))
+            {
+                if (Convert.ToInt32(exists.ExecuteScalar()) > 0)
+                    return;
+            }
+
+            using (var duplicates = new MySqlCommand(@"
+SELECT COUNT(*) FROM (
+    SELECT phone FROM inv_coupon_phones GROUP BY phone HAVING COUNT(*) > 1
+) d", conn))
+            {
+                if (Convert.ToInt32(duplicates.ExecuteScalar()) > 0)
+                    return;
+            }
+
+            using var alter = new MySqlCommand(
+                "ALTER TABLE inv_coupon_phones ADD UNIQUE KEY uq_one_coupon_per_phone (phone)", conn);
+            alter.ExecuteNonQuery();
+        }
+
+        public static void EnsureOrderCouponColumns(MySqlConnection conn)
+        {
+            EnsureColumnExists(conn, "inv_orders", "coupon_code", "VARCHAR(40) NULL");
+            EnsureColumnExists(conn, "inv_orders", "coupon_discount", "DECIMAL(12,2) NOT NULL DEFAULT 0.00");
+            EnsureColumnExists(conn, "inv_orders", "coupon_allocated", "TINYINT(1) NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, "inv_order_details", "coupon_share", "DECIMAL(12,2) NOT NULL DEFAULT 0.00");
         }
 
         public static void EnsureClosingBalanceSchema(MySqlConnection conn)
@@ -363,6 +519,36 @@ CREATE TABLE IF NOT EXISTS pricing_profit_slabs
                 cmd.Parameters.AddWithValue("@sort", order++);
                 cmd.ExecuteNonQuery();
             }
+        }
+
+        public static void EnsureSpecialCustomerSchema(MySqlConnection conn)
+        {
+            EnsureColumnExists(conn, "inv_customers", "reward_last_order_id", "INT NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, "inv_customers", "reward_return_adjust", "DECIMAL(12,2) NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, "inv_orders", "special_return_open", "TINYINT(1) NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, "inv_orders", "special_return_note", "VARCHAR(200) NULL");
+            EnsureColumnExists(conn, "inv_orders", "special_return_at", "DATETIME NULL");
+            EnsureColumnExists(conn, "inv_orders", "special_return_by", "VARCHAR(100) NULL");
+
+            string createResets = @"
+CREATE TABLE IF NOT EXISTS inv_reward_resets
+(
+    id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    phone VARCHAR(20) NOT NULL,
+    customer_name VARCHAR(160) NOT NULL,
+    previous_order_id INT NOT NULL DEFAULT 0,
+    reset_to_order_id INT NOT NULL DEFAULT 0,
+    cleared_amount DECIMAL(12,2) NOT NULL DEFAULT 0,
+    note VARCHAR(200) NULL,
+    created_by VARCHAR(100) NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY ix_reward_resets_phone (phone)
+);";
+            using (MySqlCommand cmd = new MySqlCommand(createResets, conn))
+                cmd.ExecuteNonQuery();
+
+            EnsureColumnExists(conn, "inv_reward_resets", "reward_percent", "DECIMAL(6,2) NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, "inv_customers", "manual_reward_percent", "DECIMAL(6,2) NOT NULL DEFAULT 0");
         }
 
     }

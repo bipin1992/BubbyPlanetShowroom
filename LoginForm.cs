@@ -20,7 +20,15 @@ namespace BubbyPlanetShowroom
         private static readonly Color FieldFocus = Color.FromArgb(240, 253, 250);
 
         public static string LoggedInUser = "";
+        public static string LoggedInName = "";
         public string SelectedRole { get; private set; } = "";
+        public string SignedInName { get; private set; } = "";
+
+        public static void SignOut()
+        {
+            LoggedInUser = "";
+            LoggedInName = "";
+        }
 
         private Panel brandPanel = new Panel();
         private Panel formPanel = new Panel();
@@ -69,13 +77,23 @@ namespace BubbyPlanetShowroom
 
         private void btnLogin_Click(object? sender, EventArgs e)
         {
-            string username = txtUsername.Text.Trim();
-            string password = txtPassword.Text.Trim();
-            string role = cmbRole.SelectedItem?.ToString() ?? "";
+            string username = "";
+            string password = "";
+            string role = "";
 
-            //string username = "Bipin";
-            //string password = "1234";
-            //string role = "Master Admin";
+            if (Testing.Enabled)
+            {
+                username = "Bipin";
+                password = "qweqwe";
+                role = "Master Admin";
+            }
+            else
+            {
+                // This login is only the name typed now. The previous person is not reused.
+                username = txtUsername.Text.Trim();
+                password = txtPassword.Text.Trim();
+                role = cmbRole.SelectedItem?.ToString() ?? "";
+            }
 
             if (username == "" || password == "" || role == "")
             {
@@ -89,18 +107,27 @@ namespace BubbyPlanetShowroom
                 {
                     conn.Open();
 
-                    string query = "SELECT COUNT(*) FROM inv_users WHERE username=@u AND password=@p AND role=@r";
+                    string query = @"SELECT IFNULL(full_name,'')
+                        FROM inv_users
+                        WHERE username=@u AND password=@p AND role=@r
+                        LIMIT 1";
 
                     MySqlCommand cmd = new MySqlCommand(query, conn);
                     cmd.Parameters.AddWithValue("@u", username);
                     cmd.Parameters.AddWithValue("@p", password);
                     cmd.Parameters.AddWithValue("@r", role);
 
-                    int count = Convert.ToInt32(cmd.ExecuteScalar());
+                    object found = cmd.ExecuteScalar();
 
-                    if (count > 0)
+                    if (found != null && found != DBNull.Value)
                     {
+                        string name = (found.ToString() ?? "").Trim();
+                        if (name.Length == 0)
+                            name = username;
+
                         LoggedInUser = username;
+                        LoggedInName = name;
+                        SignedInName = name;
                         SelectedRole = role;
                         DialogResult = DialogResult.OK;
                         Close();
@@ -387,6 +414,15 @@ namespace BubbyPlanetShowroom
             // Two-tone brand mark (Bubby=blue, planet=green) — full "y" visible
             using Font brandFont = new Font("Segoe UI", 28f, FontStyle.Bold, GraphicsUnit.Point);
             BrandNameLabel.DrawBrand(e.Graphics, brandFont, new Point(40, 48));
+
+            using Font versionFont = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Point);
+            TextRenderer.DrawText(
+                e.Graphics,
+                AppVersion.Display,
+                versionFont,
+                new Rectangle(40, 96, brandPanel.Width - 80, 22),
+                Color.FromArgb(204, 251, 241),
+                TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
         }
 
         private static Label MakeChip(string text, Color bg, int left, int top)
